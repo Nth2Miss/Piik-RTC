@@ -8,6 +8,7 @@ namespace PiikRTC
     {
         public const int GwlExStyle = -20;
         public const long WsExToolWindow = 0x00000080;
+        public const uint GwHwndNext = 2;
         public const int DwmwaCloaked = 14;
         public const int PwRenderFullContent = 2;
         public const int WmNull = 0x0000;
@@ -111,6 +112,12 @@ namespace PiikRTC
 
         [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
         public static extern IntPtr GetWindowLongPtr(IntPtr window, int index);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetWindow(IntPtr window, uint command);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetShellWindow();
 
         [DllImport("user32.dll")]
         public static extern bool GetWindowRect(IntPtr window, out Rect rect);

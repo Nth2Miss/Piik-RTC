@@ -475,7 +475,8 @@ function App({ service }: { service:RoomService }) {
     service.setNativeEntryGate(async provider => {
       if (!isDesktopApp || (provider !== 'volc' && provider !== 'volc2') || !desktopBridge?.nativeComponent) return true;
       let status: DesktopNativeComponentStatus;
-      try { status = await desktopBridge.nativeComponent({ operation: 'status' }); }
+      // Local-only: room entry must not wait for the GitHub release manifest.
+      try { status = await desktopBridge.nativeComponent({ operation: 'status', local: true }); }
       catch { return true; }
       setNativeComponentStatus(status);
       if (!status.supported || status.available) return true;

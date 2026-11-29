@@ -135,7 +135,7 @@ export interface DesktopUpdateProgress {
 
 export interface DesktopBridge {
   nativeRtc?(options: Record<string, unknown>): Promise<Record<string, unknown>>;
-  nativeComponent?(options: { operation: 'status' | 'install'; force?: boolean }): Promise<DesktopNativeComponentStatus>;
+  nativeComponent?(options: { operation: 'status' | 'install'; force?: boolean; local?: boolean }): Promise<DesktopNativeComponentStatus>;
   isDesktop: true;
   captureMode?: 'webview2';
   platform: string;

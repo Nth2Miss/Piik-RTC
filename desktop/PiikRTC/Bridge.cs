@@ -147,7 +147,7 @@ namespace PiikRTC
                 case "nativeComponent":
                 {
                     var nativeOperation = GetString(payload, "operation");
-                    if (nativeOperation == "status") return (await NativeComponent.GetStatusAsync(GetBool(payload, "force"))).ToJson();
+                    if (nativeOperation == "status") return (await NativeComponent.GetStatusAsync(GetBool(payload, "force"), GetBool(payload, "local"))).ToJson();
                     if (nativeOperation == "install")
                     {
                         var progress = new Progress<NativeComponentProgress>(value => Post(new Dictionary<string, object>

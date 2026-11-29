@@ -32,15 +32,11 @@ namespace PiikRTC
         private readonly bool _debug;
         private FormWindowState _stateBeforeFullscreen = FormWindowState.Normal;
         private FormBorderStyle _borderBeforeFullscreen = FormBorderStyle.Sizable;
-        private NotifyIcon _trayIcon;
-        private ContextMenuStrip _trayMenu;
-        private bool _hiddenToTray;
+        private bool _offscreen;
         private bool _switchingWindowState;
         private bool _closing;
-        private bool _trayHintShown;
         private Rectangle _boundsBeforeHide;
         private FormWindowState _stateBeforeHide = FormWindowState.Normal;
-        private FormBorderStyle _borderBeforeHide = FormBorderStyle.Sizable;
         private const int WM_SYSCOMMAND = 0x0112;
         private const int SC_MINIMIZE = 0xF020;
 
@@ -86,17 +82,6 @@ namespace PiikRTC
             catch { /* icon is optional */ }
 
             BuildContextMenu();
-            _trayMenu = new ContextMenuStrip();
-            _trayMenu.Items.Add(new ToolStripMenuItem("显示主窗口", null, (_, __) => RestoreFromTray()));
-            _trayMenu.Items.Add(new ToolStripSeparator());
-            _trayMenu.Items.Add(new ToolStripMenuItem("退出", null, (_, __) => Close()));
-            _trayIcon = new NotifyIcon
-            {
-                Text = "Piik-RTC",
-                Icon = Icon ?? SystemIcons.Application,
-                ContextMenuStrip = _trayMenu,
-            };
-            _trayIcon.DoubleClick += (_, __) => RestoreFromTray();
             _webView = new WebView2
             {
                 Dock = DockStyle.Fill,
@@ -148,7 +133,7 @@ namespace PiikRTC
 
         private void SaveWindowBounds()
         {
-            var bounds = _hiddenToTray ? _boundsBeforeHide : (WindowState == FormWindowState.Normal ? Bounds : RestoreBounds);
+            var bounds = _offscreen ? _boundsBeforeHide : (WindowState == FormWindowState.Normal ? Bounds : RestoreBounds);
             _config.Width = bounds.Width;
             _config.Height = bounds.Height;
             _config.X = bounds.X;
@@ -183,55 +168,83 @@ namespace PiikRTC
             return false;
         }
 
-        private void HideToTray()
+        // A real minimize makes Chromium suspend the page, which stalls the
+        // shared video. Keep the window in its Normal state off-screen instead,
+        // leave the taskbar button in place and hand the foreground to the next
+        // window so clicking that button restores the window.
+        private void HideOffscreen()
         {
-            if (_hiddenToTray || _switchingWindowState || IsDisposed) return;
+            if (_offscreen || _switchingWindowState || IsDisposed) return;
             _switchingWindowState = true;
             try
             {
                 var minimized = WindowState == FormWindowState.Minimized;
                 _stateBeforeHide = minimized ? FormWindowState.Normal : WindowState;
                 _boundsBeforeHide = minimized || WindowState != FormWindowState.Normal ? RestoreBounds : Bounds;
-                _borderBeforeHide = FormBorderStyle;
-                WindowState = FormWindowState.Normal;
-                // A real minimize makes Chromium suspend the page, which stalls
-                // the shared video. Move the window off-screen instead so the
-                // WebView2 renderer and the capture pipeline keep running.
+                if (minimized) Win32.ShowWindow(Handle, Win32.SwShowNoActivate);
+                if (WindowState != FormWindowState.Normal) WindowState = FormWindowState.Normal;
                 Location = new Point(-32000, -32000);
-                _hiddenToTray = true;
-                if (_trayIcon != null) _trayIcon.Visible = true;
-                if (!_trayHintShown && _trayIcon != null)
-                {
-                    _trayHintShown = true;
-                    _trayIcon.ShowBalloonTip(2500, "Piik-RTC", "已最小化到托盘，屏幕共享仍在继续。双击托盘图标恢复窗口。", ToolTipIcon.Info);
-                }
+                _offscreen = true;
+                ReleaseForeground();
             }
             finally { _switchingWindowState = false; }
         }
 
-        private void RestoreFromTray()
+        private void RestoreWindow()
         {
-            if (!_hiddenToTray || _switchingWindowState || IsDisposed) return;
+            if (!_offscreen || _switchingWindowState || IsDisposed) return;
             _switchingWindowState = true;
             try
             {
-                _hiddenToTray = false;
-                if (_trayIcon != null) _trayIcon.Visible = false;
-                FormBorderStyle = _borderBeforeHide;
-                WindowState = FormWindowState.Normal;
+                _offscreen = false;
                 Bounds = _boundsBeforeHide;
                 if (_stateBeforeHide == FormWindowState.Maximized) WindowState = FormWindowState.Maximized;
                 Show();
-                Activate();
+                BringToForeground(Handle);
             }
             finally { _switchingWindowState = false; }
+        }
+
+        // Like a real minimize, hand the foreground to the next visible window
+        // so the taskbar button can immediately re-activate this one.
+        private void ReleaseForeground()
+        {
+            try
+            {
+                if (Win32.GetForegroundWindow() != Handle) return;
+                Win32.GetWindowThreadProcessId(Handle, out var self);
+                var next = Win32.GetWindow(Handle, Win32.GwHwndNext);
+                while (next != IntPtr.Zero)
+                {
+                    Win32.GetWindowThreadProcessId(next, out var owner);
+                    if (owner != self && Win32.IsWindowVisible(next)) break;
+                    next = Win32.GetWindow(next, Win32.GwHwndNext);
+                }
+                var target = next != IntPtr.Zero ? next : Win32.GetShellWindow();
+                if (target != IntPtr.Zero) BringToForeground(target);
+            }
+            catch { /* keep running even if focus stays here */ }
+        }
+
+        private void BringToForeground(IntPtr target)
+        {
+            try
+            {
+                var foreground = Win32.GetForegroundWindow();
+                var foregroundThread = Win32.GetWindowThreadProcessId(foreground, out _);
+                var currentThread = Win32.GetCurrentThreadId();
+                var attached = foregroundThread != 0 && foregroundThread != currentThread && Win32.AttachThreadInput(currentThread, foregroundThread, true);
+                try { Win32.SetForegroundWindow(target); }
+                finally { if (attached) Win32.AttachThreadInput(currentThread, foregroundThread, false); }
+            }
+            catch { /* window is still shown */ }
         }
 
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == WM_SYSCOMMAND && (m.WParam.ToInt32() & 0xFFF0) == SC_MINIMIZE)
             {
-                HideToTray();
+                HideOffscreen();
                 return;
             }
             base.WndProc(ref m);
@@ -242,7 +255,7 @@ namespace PiikRTC
             base.OnResize(e);
             if (!_switchingWindowState && WindowState == FormWindowState.Minimized && IsHandleCreated && !IsDisposed)
             {
-                try { BeginInvoke(new Action(HideToTray)); }
+                try { BeginInvoke(new Action(HideOffscreen)); }
                 catch (InvalidOperationException) { /* handle is closing */ }
             }
         }
@@ -250,15 +263,13 @@ namespace PiikRTC
         protected override void OnActivated(EventArgs e)
         {
             base.OnActivated(e);
-            if (_hiddenToTray && !_switchingWindowState) RestoreFromTray();
+            if (_offscreen && !_switchingWindowState) RestoreWindow();
         }
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
-                if (_trayIcon != null) { _trayIcon.Visible = false; _trayIcon.Dispose(); _trayIcon = null; }
-                if (_trayMenu != null) { _trayMenu.Dispose(); _trayMenu = null; }
                 _contextMenu?.Dispose();
                 _contextMenu = null;
             }

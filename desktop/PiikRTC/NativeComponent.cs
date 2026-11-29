@@ -86,6 +86,8 @@ namespace PiikRTC
         private static NativeMetadata? _cachedMetadata;
         private static DateTime _cachedAt;
         private static readonly TimeSpan CacheDuration = TimeSpan.FromMinutes(5);
+        private static DateTime _failedAt;
+        private static readonly TimeSpan FailureBackoff = TimeSpan.FromSeconds(60);
         private static int _installing;
 
         private sealed class NativeMetadata
@@ -128,7 +130,7 @@ namespace PiikRTC
             }
         }
 
-        public static async Task<NativeComponentStatus> GetStatusAsync(bool force)
+        public static async Task<NativeComponentStatus> GetStatusAsync(bool force, bool localOnly = false)
         {
             var status = new NativeComponentStatus();
             var directory = ResolveDirectory();
@@ -139,6 +141,29 @@ namespace PiikRTC
             {
                 status.InstalledVersion = ReadVersion(directory);
                 status.Sdk = ReadSdk(directory);
+            }
+
+            if (localOnly)
+            {
+                // Entering a room must not wait for the GitHub release manifest.
+                // Installed users get their status from disk; everyone else is
+                // offered the component again once the in-room status loads.
+                NativeMetadata? cached;
+                lock (CacheGate) cached = _cachedMetadata;
+                if (cached != null)
+                {
+                    status.Supported = true;
+                    status.LatestVersion = cached.Version;
+                    status.Size = cached.Size;
+                    if (!string.IsNullOrWhiteSpace(cached.Sdk)) status.Sdk = cached.Sdk;
+                    status.UpdateAvailable = status.Available && !string.IsNullOrWhiteSpace(status.InstalledVersion)
+                        && !string.Equals(status.InstalledVersion, cached.Version, StringComparison.OrdinalIgnoreCase);
+                }
+                else
+                {
+                    status.Supported = status.Available;
+                }
+                return status;
             }
 
             try
@@ -289,6 +314,9 @@ namespace PiikRTC
             {
                 cached = _cachedMetadata;
                 if (!force && cached != null && DateTime.UtcNow - _cachedAt < CacheDuration) return cached;
+                // GitHub may be unreachable; do not pay the full timeout on every
+                // status poll or room entry while the failure is fresh.
+                if (!force && cached == null && _failedAt != default && DateTime.UtcNow - _failedAt < FailureBackoff) return null;
             }
 
             var errors = new List<string>();
@@ -302,7 +330,7 @@ namespace PiikRTC
                         if (!response.IsSuccessStatusCode) throw new InvalidOperationException("HTTP " + (int)response.StatusCode);
                         var metadata = ParseMetadata(await response.Content.ReadAsStringAsync());
                         if (metadata == null) throw new InvalidOperationException("版本清单中没有 native 段。");
-                        lock (CacheGate) { _cachedMetadata = metadata; _cachedAt = DateTime.UtcNow; }
+                        lock (CacheGate) { _cachedMetadata = metadata; _cachedAt = DateTime.UtcNow; _failedAt = default; }
                         return metadata;
                     }
                 }
@@ -312,6 +340,7 @@ namespace PiikRTC
                 }
             }
 
+            lock (CacheGate) _failedAt = DateTime.UtcNow;
             if (cached != null) return cached;
             throw new InvalidOperationException(errors.Count == 0 ? "无法读取原生组件清单。" : string.Join("；", errors.Take(2)));
         }
