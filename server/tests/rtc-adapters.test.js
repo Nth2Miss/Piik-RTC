@@ -89,6 +89,30 @@ test('火山网页接收原生新版主流：订阅主流并忽略旧屏幕流�
   await adapter.unsubscribe(user);
   assert.equal(f.calls.some(([name])=>name==='unsubscribe-main'),true);
 });
+
+test('火山发布从主流切到屏幕流时取消旧订阅，只播放当前流的声音', async t => {
+  const raw = browser(t), f = volcFixture(raw,{
+    subscribeStream:async (_uid,kind)=>f.calls.push(['subscribe-main',kind]),
+    unsubscribeStream:async (_uid,kind)=>f.calls.push(['unsubscribe-main',kind]),
+  });
+  f.sdk.default.events.onUserPublishStream = 'main-published';
+  f.sdk.StreamIndex.STREAM_INDEX_MAIN = 0;
+  const adapter = new VolcRtcAdapter({emit(){}},async()=>f.sdk);
+  await adapter.join('app','room','fake-token',1); t.after(()=>adapter.leave());
+  f.emit('main-published',{userId:'7',mediaType:3});
+  const user = adapter.remoteUsers[0];
+  await adapter.subscribe(user,'video'); await adapter.subscribe(user,'audio');
+  assert.equal(user.streamIndex,0);
+  f.emit('onUserPublishScreen',{userId:'7',mediaType:3});
+  await flush();
+  assert.equal(user.streamIndex,1);
+  assert.equal(f.calls.some(([name,kind])=>name==='unsubscribe-main'&&kind===3),true);
+  await adapter.subscribe(user,'video'); await adapter.subscribe(user,'audio');
+  user.audioTrack.setVolume(80); user.audioTrack.play();
+  const volumes = f.calls.filter(([name])=>name==='volume');
+  assert.deepEqual(volumes.slice(-2).map(([,volume])=>volume),[0,80]);
+  assert.equal(f.calls.some(([name])=>name==='unsubscribe'),false);
+});
 function agoraFixture(overrides = {}) {
   const calls = [];
   const client = { remoteUsers:[], on() {}, join:async () => 42, leave:async () => calls.push(['leave']),

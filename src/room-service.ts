@@ -211,7 +211,7 @@ export function createRoomService() {
   function connectionSnapshot(): ConnectionSnapshot {
     const snapshot: ConnectionSnapshot = {
       viewerRecovery:viewerRecovery.export().at(-1),
-      playbackElement:nativePlaybackState(),
+      playbackElement:videoPlaybackState(),
       shareId:shareDiagnostics.shareId,
       capturePipeline:capture?.diagnostics?.() ?? lastCapturePipeline,
       at:Date.now(), connected:state.connected, connecting:state.connecting, connection:state.connection,
@@ -318,7 +318,7 @@ export function createRoomService() {
       else notify(`切换画面失败：${errorText(error)}`, true);
     },
   });
-  function nativePlaybackState(): VideoPlaybackState | undefined {
+  function videoPlaybackState(): VideoPlaybackState | undefined {
     const video = state.video;
     return video && 'getPlaybackState' in video ? video.getPlaybackState?.() : undefined;
   }
@@ -329,8 +329,8 @@ export function createRoomService() {
       const expected = intended === undefined ? participants.find(person => person.sharing && person.uid !== state.uid)
         : participants.find(person => person.uid === intended && person.sharing && person.uid !== state.uid);
       const remote = expected ? client.remoteUsers.find(user => user.uid === expected.uid) : undefined;
-      const native = nativePlaybackState();
-      const frameReady = native ? hasVideoOutput(native) : !!state.video;
+      const playback = videoPlaybackState();
+      const frameReady = playback ? hasVideoOutput(playback) : !!state.video;
       return {
         scope:joined && state.room ? `${state.room.id}:${revision}` : undefined,
         enabled:!viewerExplicitlyCleared && (state.room?.provider === 'volc' || state.room?.provider === 'volc2'),
@@ -338,7 +338,7 @@ export function createRoomService() {
         visible:!document.hidden,paused:source.isPaused,leaseHealthy:quotaLeaseAt > 0 && Date.now() - quotaLeaseAt <= 60000,
         intentRevision:viewerIntentRevision,targetUid:expected?.uid,published:!!remote?.hasVideo,
         videoReady:!!remote?.hasVideo && !!remote.videoTrack && selected === expected?.uid && frameReady,
-        playbackBlocked:native?.playError === 'blocked',
+        playbackBlocked:playback?.playError === 'blocked',
       };
     },
     disconnect:() => disconnectMedia(true), connect:() => connectMedia(false), select, resubscribe:uid => select(uid, true),

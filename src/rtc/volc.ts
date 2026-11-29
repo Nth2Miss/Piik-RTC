@@ -62,9 +62,13 @@ export class VolcRtcAdapter implements RtcAdapter {
       if (this.engine !== engine) return;
       const user = this.remote(Number(userId));
       if (user.streamIndex !== undefined && user.streamIndex !== index) {
+        const previous = user.streamIndex;
         user.videoTrack?.stop(); user.audioTrack?.stop(); user.videoTrack = undefined; user.audioTrack = undefined;
         user.hasAudio = false; user.hasVideo = false; this.subscriptions.cancel(user);
         user.publicationRevision = (user.publicationRevision ?? 0) + 1;
+        // The engine keeps playing subscribed audio until it is told otherwise,
+        // so release the stream the publication switched away from.
+        void this.unsubscribeIndex(engine, Number(userId), previous);
       }
       user.streamIndex = index;
       if ((mediaType & 2) && !user.hasVideo) user.publicationRevision = (user.publicationRevision ?? 0) + 1;
@@ -267,8 +271,13 @@ export class VolcRtcAdapter implements RtcAdapter {
     const user = this.remotes.get(uid), publicationRevision = user?.publicationRevision;
     let volume = 100, playing = false;
     const apply = () => {
-      if (this.engine === engine && this.remotes.get(uid) === user && user?.publicationRevision === publicationRevision)
-        engine.setPlaybackVolume(id, user?.streamIndex === 0 ? sdk.StreamIndex.STREAM_INDEX_MAIN : sdk.StreamIndex.STREAM_INDEX_SCREEN, playing ? volume : 0);
+      if (!(this.engine === engine && this.remotes.get(uid) === user && user?.publicationRevision === publicationRevision)) return;
+      const active = user?.streamIndex === 0 ? sdk.StreamIndex.STREAM_INDEX_MAIN : sdk.StreamIndex.STREAM_INDEX_SCREEN;
+      const inactive = active === sdk.StreamIndex.STREAM_INDEX_MAIN ? sdk.StreamIndex.STREAM_INDEX_SCREEN : sdk.StreamIndex.STREAM_INDEX_MAIN;
+      // Mute the other stream index first: a leftover subscription from the
+      // previous publication would otherwise play its audio at full volume.
+      engine.setPlaybackVolume(id, inactive, 0);
+      engine.setPlaybackVolume(id, active, playing ? volume : 0);
     };
     // The engine starts audio on subscription; hold it until the controller plays it.
     apply();
@@ -306,6 +315,15 @@ export class VolcRtcAdapter implements RtcAdapter {
     user.videoTrack = undefined; user.audioTrack = undefined;
   }
   async renewToken(token: string) { await this.context().engine.updateToken(token); }
+  private async unsubscribeIndex(engine: IRTCEngine, uid: number, index: 0 | 1) {
+    const sdk = this.sdk;
+    if (!sdk || this.engine !== engine || !this.roomReady) return;
+    try {
+      await (index === 0
+        ? engine.unsubscribeStream(String(uid), sdk.MediaType.AUDIO_AND_VIDEO)
+        : engine.unsubscribeScreen(String(uid), sdk.MediaType.AUDIO_AND_VIDEO));
+    } catch { /* the old stream may already be gone */ }
+  }
   private localStats(): VolcLocalVideoStats | undefined {
     if (!this.engine) return undefined;
     if (this.localScreen) return this.localScreen.stats;
