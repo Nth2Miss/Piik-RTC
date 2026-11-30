@@ -89,7 +89,7 @@ jobs:
           name: Piik-RTC-desktop-v${{ steps.version.outputs.version }}
           path: |
             release/Piik-RTC-v${{ steps.version.outputs.version }}.exe
-            release/native-volc-v${{ steps.version.outputs.version }}.zip
+            release/native-volc-v*.zip
             release/version.json
             release/release-notes.md
           if-no-files-found: error
@@ -136,7 +136,7 @@ jobs:
           body_path: release/release-notes.md
           files: |
             release/Piik-RTC-v${{ needs.build.outputs.version }}.exe
-            release/native-volc-v${{ needs.build.outputs.version }}.zip
+            release/native-volc-v*.zip
             release/version.json
           generate_release_notes: ${{ steps.release-notes.outputs.generate == 'true' }}
           fail_on_unmatched_files: true

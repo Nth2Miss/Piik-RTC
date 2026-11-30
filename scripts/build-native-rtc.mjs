@@ -5,7 +5,14 @@ import path from 'node:path';
 import { quotePowerShell, windowsArchiveCommand } from './windows-archive.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
-const componentVersion = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version;
+// The native runtime has its own version: bump component-version.txt only when
+// PiikVolc.cpp, the SDK or the bridge changes, so app-only releases do not make
+// every installed client download the runtime again.
+const componentVersionFile = path.join(root, 'desktop', 'native', 'PiikVolc', 'component-version.txt');
+const componentVersion = existsSync(componentVersionFile)
+  ? readFileSync(componentVersionFile, 'utf8').trim()
+  : JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version;
+if (!/^\d+\.\d+\.\d+$/.test(componentVersion)) throw new Error('原生组件版本号格式不正确：' + componentVersion);
 const version = '3.60.107.2100';
 const download = 'https://portal.volccdn.com/obj/volcfe/cloud-universal-doc/upload_ea0375d4e0a1dba99e6c4adc082da1b3.zip';
 const sha256 = '3c90a7cb0e57a4e6b1f5eda3fa8dbfdb190635360a149cb739098713623463d7';

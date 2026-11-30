@@ -45,6 +45,11 @@ if (versionOverride && !/^\d+\.\d+\.\d+$/.test(versionOverride)) {
   process.exit(1);
 }
 const packageVersion = versionOverride || JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version;
+// The native runtime is versioned independently; only its own changes bump it.
+const componentVersionFile = path.join(root, 'desktop', 'native', 'PiikVolc', 'component-version.txt');
+const componentVersion = existsSync(componentVersionFile)
+  ? readFileSync(componentVersionFile, 'utf8').trim()
+  : packageVersion;
 
 function parseServer(value) {
   const text = String(value || '').trim();
@@ -130,14 +135,14 @@ console.log(`单文件桌面端：${target}（${(statSync(target).size / 1024 / 
 console.log(`版本清单：${manifest}`);
 if (process.argv.includes('--native-rtc')) {
   run(process.execPath, [path.join(root, 'scripts', 'build-native-rtc.mjs')]);
-  const generated = path.join(release, `native-volc-v${packageVersion}.json`);
+  const generated = path.join(release, `native-volc-v${componentVersion}.json`);
   if (!existsSync(generated)) {
     console.error('原生组件包清单没有生成：' + generated);
     process.exit(1);
   }
 }
-const nativeMeta = path.join(release, `native-volc-v${packageVersion}.json`);
-const nativeZip = path.join(release, `native-volc-v${packageVersion}.zip`);
+const nativeMeta = path.join(release, `native-volc-v${componentVersion}.json`);
+const nativeZip = path.join(release, `native-volc-v${componentVersion}.zip`);
 if (existsSync(nativeMeta) && existsSync(nativeZip)) {
   const native = JSON.parse(readFileSync(nativeMeta, 'utf8'));
   writeManifest({
@@ -146,7 +151,7 @@ if (existsSync(nativeMeta) && existsSync(nativeZip)) {
     file: native.file,
     size: native.size,
     sha256: native.sha256,
-    url: `https://github.com/Nth2Miss/Piik-RTC/releases/download/v${native.version}/${native.file}`,
+    url: `https://github.com/Nth2Miss/Piik-RTC/releases/download/v${packageVersion}/${native.file}`,
   });
 }
 if (process.argv.includes('--native-test-bundle') && process.argv.includes('--native-rtc')) {

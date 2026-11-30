@@ -41,7 +41,8 @@ npm run desktop:dev
 - 原生统计只报告 SDK 提供的数据，不推断硬件编码状态。网页兼容新版原生 SDK 的主流发布事件，同时保留屏幕流订阅。
 - 原生组件按官方“按需集成”清单只分发 `VolcEngineRTC.dll`、`RTCFFmpeg.dll`、`openh264-4.dll`、`libEGL.dll`、`libGLESv2.dll`、`pthreadVC2.dll`，未压缩约59.5MiB，压缩包约22MiB；主程序约7.4MiB。`effect.dll`、`bdaudioeffect-mt.dll` 及 VP8/FDK AAC/NICO/FFmpeg 音频扩展不再复制。
 - 桌面端只在 Windows + `volc`/`volc2` 房间显示推荐安装提示：进房前的状态查询只读取本地安装信息，不等待 GitHub 版本清单，因此网络较差时不会卡在“列表变灰”；已安装或本次已获取过清单时弹窗询问，选择“暂不”仍可进房，之后点击“开始共享”时如果仍未安装会再次提示，共享设置里也保留手动安装入口。清单请求失败后进入 60 秒退避，避免反复卡住状态查询。房内优先通过 `gh-proxy.org` 请求 GitHub Release API，从 Release 说明中的版本信息读取 `native` 段；失败后尝试代理的 `version.json`，再回退官方 API 和直连清单。组件包优先通过 `v4.gh-proxy.org` 加速下载，失败回退 GitHub 直连；按清单中的大小和 SHA-256 校验后解压到 `%LOCALAPPDATA%\PiikRTC\native-volc\<版本>`，并清理旧版本。安装失败或跳过时回退 Web SDK。安装完成时如果媒体已经连接，会断开并重新连接一次以启用原生适配层。已安装组件的版本低于清单时，房间顶部会显示一行更新提醒，共享设置的原生组件面板也保留“更新到 <版本>”入口；更新只替换磁盘上的组件目录，当前进程已加载的 DLL 不会热替换，需要重启桌面端后生效。exe 同目录存在 `version.json` 和对应组件包时，会优先使用本地文件，便于本地构建测试。
-- 发布工作流同时上传 exe、`native-volc-v<版本>.zip` 和 `version.json`。`npm run desktop:build:native` 仍生成 exe + `native-volc` 的离线包。自动更新只替换 exe；已经安装过原生组件的用户，exe 更新下载完成后会按同一版清单一并更新组件（更新进度里显示“正在更新火山原生组件”），未安装的用户不会因此下载组件。组件仍可在房间设置里单独安装或更新。
+- 发布工作流同时上传 exe、`native-volc-v<组件版本>.zip` 和 `version.json`。`npm run desktop:build:native` 仍生成 exe + `native-volc` 的离线包。自动更新只替换 exe；已经安装过原生组件的用户，exe 更新下载完成后会按同一版清单一并更新组件（更新进度里显示“正在更新火山原生组件”），未安装的用户不会因此下载组件。组件仍可在房间设置里单独安装或更新。
+- 组件版本由 `desktop/native/PiikVolc/component-version.txt` 独立维护，只有 `PiikVolc.cpp`、火山 SDK 或桥接接口变化时才递增。仅应用层更新时 `native.version` 保持不变，已安装用户不会收到组件更新提示，也不需要重新下载约 22 MiB 运行时；发布清单里的 `native.file` 与实际组件包同名，下载地址仍指向本次应用版本的 Release。
 - 原生进房和视频发布等待 SDK 状态确认，失败或超时会释放资源，不使用 Web 首次低帧率重发逻辑。
 
 参考：[获取 SDK](https://docs.volcengine.com/docs/real-time-communication/rtc-get-sdk?lang=zh)、[PC 屏幕共享](https://docs.volcengine.com/docs/real-time-communication/pc-screen-sharing?lang=zh)、[Windows 升级指南](https://docs.volcengine.com/docs/real-time-communication/windows-client-upgrade?lang=zh)。
