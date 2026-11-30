@@ -307,16 +307,27 @@ function Choices<T extends string | number>({ label, options, value, onChange }:
 }
 function NativeComponentSettings({ state, service }: { state:RoomState; service:RoomService }) {
   const native = useNativeComponent(state.room?.provider, () => service.activateNativeRtc());
-  if (!native.enabled || native.status?.available || !native.status?.supported) return null;
+  const [updated, setUpdated] = useState(false);
+  if (!native.enabled || !native.status?.supported) return null;
+  const installed = !!native.status.available;
+  if (installed && !native.status.updateAvailable && !updated) return null;
   const progressText = native.progress?.phase === 'downloading' ? `正在下载 ${native.progress.percent}%`
     : native.progress?.phase === 'verifying' ? '正在校验 SHA-256…'
     : native.progress?.phase === 'extracting' ? '正在安装…'
     : '准备下载…';
+  const latest = native.status.latestVersion || '新版本';
+  const update = async () => { if (await native.update()) setUpdated(true); };
   return <div className="lr-door-group sw-native-settings">
-    <strong className="lr-field-cap">火山原生组件 <span className="sw-native-badge">推荐</span></strong>
-    <p className="sw-settings-note">安装后可改善首次共享帧率（约 22 MB）。</p>
-    {native.installing ? <div className="sw-native-download"><div className="sw-native-progress"><span style={{ width:`${Math.max(0, Math.min(100, native.progress?.percent || 0))}%` }}/></div><small>{progressText}</small></div>
-      : <Action icon="arrowDown" primary onClick={() => void native.install()} disabled={state.sharing || state.busy || state.connecting}>{state.sharing ? '停止共享后可安装' : '安装火山原生组件'}</Action>}
+    <strong className="lr-field-cap">火山原生组件 {!installed && <span className="sw-native-badge">推荐</span>}</strong>
+    {installed ? <>
+      <p className="sw-settings-note">{updated ? `已更新到 ${latest}，重启桌面端后生效。` : `当前 ${native.status.installedVersion || '已安装'}，发现新版本 ${latest}。更新后需重启桌面端。`}</p>
+      {native.installing ? <div className="sw-native-download"><div className="sw-native-progress"><span style={{ width:`${Math.max(0, Math.min(100, native.progress?.percent || 0))}%` }}/></div><small>{progressText}</small></div>
+        : <Action icon="arrowDown" primary onClick={() => void update()} disabled={state.busy || state.connecting || updated}>{updated ? '已更新' : `更新到 ${latest}`}</Action>}
+    </> : <>
+      <p className="sw-settings-note">安装后可改善首次共享帧率（约 22 MB）。</p>
+      {native.installing ? <div className="sw-native-download"><div className="sw-native-progress"><span style={{ width:`${Math.max(0, Math.min(100, native.progress?.percent || 0))}%` }}/></div><small>{progressText}</small></div>
+        : <Action icon="arrowDown" primary onClick={() => void native.install()} disabled={state.sharing || state.busy || state.connecting}>{state.sharing ? '停止共享后可安装' : '安装火山原生组件'}</Action>}
+    </>}
     {native.error && <p className="sw-native-error">{native.error}</p>}
   </div>;
 }

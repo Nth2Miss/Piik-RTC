@@ -43,6 +43,7 @@ export function useNativeComponent(provider?: string, onInstalled?: () => Promis
   installedRef.current = onInstalled;
 
   const needsInstall = enabled && !!status && status.supported && !status.available;
+  const needsUpdate = enabled && !!status && status.supported && status.available && status.updateAvailable;
 
   useEffect(() => {
     if (!enabled) {
@@ -101,5 +102,24 @@ export function useNativeComponent(provider?: string, onInstalled?: () => Promis
     }
   }, [enabled, installing]);
 
-  return { enabled, status, loading, installing, progress, error, needsInstall, install, refresh };
+  // Updating must not reconnect media: the DLL already loaded in this process
+  // stays in use until the desktop app restarts.
+  const update = useCallback(async () => {
+    if (!enabled || installing) return false;
+    setInstalling(true);
+    setError(undefined);
+    setProgress(undefined);
+    try {
+      const value = await desktopBridge!.nativeComponent!({ operation: 'install' });
+      publishStatus(value);
+      return value.available;
+    } catch (reason) {
+      setError(message(reason));
+      return false;
+    } finally {
+      setInstalling(false);
+    }
+  }, [enabled, installing]);
+
+  return { enabled, status, loading, installing, progress, error, needsInstall, needsUpdate, install, update, refresh };
 }
