@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import path from 'node:path';
+import { quotePowerShell, windowsArchiveCommand } from './windows-archive.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const helperProject = path.join(root, 'desktop', 'native', 'PiikAudio', 'PiikAudio.csproj');
@@ -146,7 +147,6 @@ if (existsSync(nativeMeta) && existsSync(nativeZip)) {
 }
 if (process.argv.includes('--native-test-bundle') && process.argv.includes('--native-rtc')) {
   const archive = path.join(release, `Piik-RTC-native-v${packageVersion}.zip`);
-  const quote = value => "'" + value.replaceAll("'", "''") + "'";
-  run('powershell.exe', ['-NoProfile', '-Command', `Compress-Archive -LiteralPath ${quote(target)},${quote(path.join(release, 'native-volc'))} -DestinationPath ${quote(archive)} -Force`]);
+  run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', windowsArchiveCommand(`Compress-Archive -LiteralPath ${quotePowerShell(target)},${quotePowerShell(path.join(release, 'native-volc'))} -DestinationPath ${quotePowerShell(archive)} -Force`)]);
   console.log(`原生测试压缩包：${archive}（${(statSync(archive).size / 1024 / 1024).toFixed(2)} MB）`);
 }

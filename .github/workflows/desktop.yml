@@ -71,6 +71,9 @@ jobs:
       - name: Test update integrity
         run: dotnet run --project desktop/tests/UpdateIntegrity.Tests.csproj --configuration Release
 
+      - name: Test Windows archive handling
+        run: node --test server/tests/windows-archive.test.js
+
       - name: Build desktop
         env:
           PIIK_DEFAULT_SERVER_URL: ${{ vars.PIIK_DEFAULT_SERVER_URL }}

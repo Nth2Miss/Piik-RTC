@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { quotePowerShell, windowsArchiveCommand } from './windows-archive.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const componentVersion = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version;
@@ -24,7 +25,9 @@ mkdirSync(cache,{recursive:true});
 if (existsSync(archive) && archiveSha() !== sha256) rmSync(archive,{force:true});
 if (!existsSync(archive)) run('curl.exe',['--fail','--location','--max-time','180',download,'--output',archive]);
 if (archiveSha() !== sha256) throw new Error('火山 SDK 压缩包摘要不匹配，请删除缓存包后重新下载。');
-if (!existsSync(path.join(sdk,'include','bytertc_engine.h'))) run('powershell.exe',['-NoProfile','-Command',`Expand-Archive -LiteralPath '${archive.replaceAll("'","''")}' -DestinationPath '${extracted.replaceAll("'","''")}' -Force`]);
+const sdkHeader = path.join(sdk,'include','bytertc_engine.h');
+if (!existsSync(sdkHeader)) run('powershell.exe',['-NoProfile','-NonInteractive','-Command',windowsArchiveCommand(`Expand-Archive -LiteralPath ${quotePowerShell(archive)} -DestinationPath ${quotePowerShell(extracted)} -Force`)]);
+if (!existsSync(sdkHeader)) throw new Error('火山 SDK 解压后缺少头文件：' + sdkHeader);
 const vswhere = path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)','Microsoft Visual Studio','Installer','vswhere.exe');
 const found = spawnSync(vswhere,['-latest','-products','*','-requires','Microsoft.VisualStudio.Component.VC.Tools.x86.x64','-find','VC\\Auxiliary\\Build\\vcvars64.bat'],{encoding:'utf8',windowsHide:true});
 if (found.error) throw found.error;
@@ -54,7 +57,7 @@ const bytes = dlls.reduce((sum,name)=>sum+statSync(path.join(runtime,name)).size
 const componentZip = path.join(root,'release',`native-volc-v${componentVersion}.zip`);
 const componentMeta = path.join(root,'release',`native-volc-v${componentVersion}.json`);
 rmSync(componentZip,{force:true});
-run('powershell.exe',['-NoProfile','-Command',`Compress-Archive -Path '${path.join(root,'release','native-volc').replaceAll("'","''")}\\*' -DestinationPath '${componentZip.replaceAll("'","''")}' -Force`]);
+run('powershell.exe',['-NoProfile','-NonInteractive','-Command',windowsArchiveCommand(`Compress-Archive -Path ${quotePowerShell(path.join(root,'release','native-volc','*'))} -DestinationPath ${quotePowerShell(componentZip)} -Force`)]);
 const componentSha = createHash('sha256').update(readFileSync(componentZip)).digest('hex');
 const metadata = {version:componentVersion,sdk:version,file:path.basename(componentZip),size:statSync(componentZip).size,sha256:componentSha};
 writeFileSync(componentMeta,JSON.stringify(metadata)+'\n');
