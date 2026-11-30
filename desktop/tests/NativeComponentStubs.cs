@@ -9,13 +9,16 @@ namespace PiikRTC
 
     internal static class Log
     {
+        public static string FilePath => Path.Combine(Path.GetTempPath(), "piik-test.log");
         public static void Write(string message) { }
     }
+}
 
-    internal static class UpdateChecker
+namespace System.Windows.Forms
+{
+    internal static class Application
     {
-        public const string ApiUrl = "https://github.test/api";
-        public const string ApiProxyUrl = "https://proxy.test/api";
-        public static string ProxyUrl(string url) => "https://proxy.test/" + url;
+        public static string ExecutablePath => Path.Combine(Path.GetTempPath(), "piik-test-update-" + System.Environment.ProcessId, "Piik.exe");
+        public static void Exit() { }
     }
 }

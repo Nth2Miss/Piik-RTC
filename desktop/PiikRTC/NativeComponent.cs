@@ -340,51 +340,34 @@ namespace PiikRTC
 
         internal static async Task<NativeMetadata?> FetchMetadataAsync(HttpClient client, string[] apiUrls, string[] manifestUrls, List<string> errors)
         {
-            foreach (var url in apiUrls)
+            var routes = new[]
+            {
+                new { Url = apiUrls[0], Api = true },
+                new { Url = manifestUrls[0], Api = false },
+                new { Url = apiUrls[1], Api = true },
+                new { Url = manifestUrls[1], Api = false },
+            };
+            foreach (var route in routes)
             {
                 try
                 {
-                    using (var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(4)))
-                    using (var request = new HttpRequestMessage(HttpMethod.Get, url))
+                    using (var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(route.Api ? 4 : 8)))
+                    using (var request = new HttpRequestMessage(HttpMethod.Get, route.Url))
                     {
-                        request.Headers.Accept.ParseAdd("application/vnd.github+json");
+                        if (route.Api) request.Headers.Accept.ParseAdd("application/vnd.github+json");
                         using (var response = await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellation.Token))
                         {
                             if (!response.IsSuccessStatusCode) throw new InvalidOperationException("HTTP " + (int)response.StatusCode);
-                            var manifest = ReleaseManifest.FromReleaseJson(await response.Content.ReadAsStringAsync());
-                            var metadata = ParseMetadata(manifest);
-                            if (metadata == null)
-                            {
-                                errors.Add(url + " -> Release 说明中没有有效的版本信息。");
-                                continue;
-                            }
+                            var text = await response.Content.ReadAsStringAsync();
+                            var metadata = route.Api ? ParseMetadata(ReleaseManifest.FromReleaseJson(text)) : ParseMetadata(text);
+                            if (metadata == null) throw new InvalidOperationException("没有有效的原生组件版本信息。");
                             return metadata;
                         }
                     }
                 }
                 catch (Exception exception)
                 {
-                    errors.Add(url + " -> " + exception.Message);
-                }
-            }
-
-            // Existing releases and clients continue to use the version.json asset.
-            foreach (var url in manifestUrls)
-            {
-                try
-                {
-                    using (var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(8)))
-                    using (var response = await client.GetAsync(url, HttpCompletionOption.ResponseContentRead, cancellation.Token))
-                    {
-                        if (!response.IsSuccessStatusCode) throw new InvalidOperationException("HTTP " + (int)response.StatusCode);
-                        var metadata = ParseMetadata(await response.Content.ReadAsStringAsync());
-                        if (metadata == null) throw new InvalidOperationException("版本清单中没有 native 段。");
-                        return metadata;
-                    }
-                }
-                catch (Exception exception)
-                {
-                    errors.Add(url + " -> " + exception.Message);
+                    errors.Add(route.Url + " -> " + exception.Message);
                 }
             }
 

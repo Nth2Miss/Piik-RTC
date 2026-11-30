@@ -54,8 +54,9 @@ namespace PiikRTC
     {
         private const string Owner = "Nth2Miss";
         private const string Repository = "Piik-RTC";
+        private const string ApiProxyBase = "https://gh-proxy.org/";
         internal const string ApiUrl = "https://api.github.com/repos/" + Owner + "/" + Repository + "/releases/latest";
-        internal const string ApiProxyUrl = "https://gh-proxy.org/" + ApiUrl;
+        internal const string ApiProxyUrl = ApiProxyBase + ApiUrl;
         private const string ReleasesLatestUrl = "https://github.com/" + Owner + "/" + Repository + "/releases/latest";
         private const string ReleasesAtomUrl = "https://github.com/" + Owner + "/" + Repository + "/releases.atom";
         private const string VersionManifestUrl = "https://github.com/" + Owner + "/" + Repository + "/releases/latest/download/version.json";
@@ -89,14 +90,14 @@ namespace PiikRTC
         private static volatile ReleaseInfo _pendingRelease;
         private static long _lastProgressTicks;
 
-        public static async Task<UpdateStatus> CheckForUpdateAsync(bool manual)
+        public static async Task<UpdateStatus> CheckForUpdateAsync(bool manual, HttpClient metadataClient = null)
         {
             var current = CurrentVersion();
             if (!manual && IsDisabled()) return new UpdateStatus { State = "disabled", CurrentVersion = current.ToString(3) };
             await CheckGate.WaitAsync();
             try
             {
-                var release = await FindLatestAsync();
+                var release = await FindLatestAsync(metadataClient);
                 if (release == null)
                 {
                     Log.Write("update check: no release information");
@@ -114,12 +115,10 @@ namespace PiikRTC
                     };
                 }
 
-                // A mirror may announce a version, but only GitHub's authenticated
-                // API can authorize the bytes that will be executed.
-                var verified = await QueryApiAsync("https://api.github.com/repos/" + Owner + "/" + Repository
-                    + "/releases/tags/" + Uri.EscapeDataString(release.Tag), TimeSpan.FromSeconds(15), true);
-                if (verified == null || verified.Version != release.Version || verified.TrustedDigests.Count == 0)
-                    throw new InvalidOperationException("无法从 GitHub 官方接口验证更新文件，请稍后重试或手动下载。不会安装未经验证的镜像文件。");
+                var verified = release.TrustedDigests.Count > 0 && release.AssetUrls.Count > 0
+                    ? release : await FindVerifiedReleaseAsync(release, metadataClient, metadataClient);
+                if (verified == null)
+                    throw new InvalidOperationException("无法获取更新文件的校验信息，请稍后重试或到 GitHub Releases 手动下载。");
                 _pendingRelease = verified;
                 var target = TargetPath(verified);
                 return new UpdateStatus
@@ -239,35 +238,34 @@ namespace PiikRTC
             return Normalize(version);
         }
 
-        private static async Task<ReleaseInfo> FindLatestAsync()
+        internal static async Task<ReleaseInfo> FindLatestAsync(HttpClient client = null)
         {
             var errors = new List<string>();
 
             try
             {
-                var release = await QueryApiAsync(ApiProxyUrl, TimeSpan.FromSeconds(4));
+                var release = await QueryApiAsync(ApiProxyUrl, TimeSpan.FromSeconds(4), true, client);
                 if (release != null) return release;
             }
             catch (Exception exception) { errors.Add("proxy api: " + exception.Message); }
 
             try
             {
-                var release = await QueryApiAsync(ApiUrl, TimeSpan.FromSeconds(4));
-                if (release != null) return release;
-            }
-            catch (Exception exception) { errors.Add("api: " + exception.Message); }
-
-            // Older releases retain the manifest asset as a compatibility fallback.
-            try
-            {
-                var release = await QueryManifestAsync(ProxyUrl(VersionManifestUrl), TimeSpan.FromSeconds(8));
+                var release = await QueryManifestAsync(ProxyUrl(VersionManifestUrl), TimeSpan.FromSeconds(8), false, client);
                 if (release != null) return release;
             }
             catch (Exception exception) { errors.Add("proxy manifest: " + exception.Message); }
 
             try
             {
-                var release = await QueryManifestAsync(VersionManifestUrl, TimeSpan.FromSeconds(8));
+                var release = await QueryApiAsync(ApiUrl, TimeSpan.FromSeconds(4), true, client);
+                if (release != null) return release;
+            }
+            catch (Exception exception) { errors.Add("api: " + exception.Message); }
+
+            try
+            {
+                var release = await QueryManifestAsync(VersionManifestUrl, TimeSpan.FromSeconds(8), false, client);
                 if (release != null) return release;
             }
             catch (Exception exception) { errors.Add("manifest: " + exception.Message); }
@@ -290,10 +288,42 @@ namespace PiikRTC
             return null;
         }
 
-        private static async Task<ReleaseInfo> QueryManifestAsync(string url, TimeSpan timeout)
+        internal static async Task<ReleaseInfo> FindVerifiedReleaseAsync(ReleaseInfo announced, HttpClient apiClient = null, HttpClient manifestClient = null)
+        {
+            var tag = Uri.EscapeDataString(announced.Tag);
+            var api = "https://api.github.com/repos/" + Owner + "/" + Repository + "/releases/tags/" + tag;
+            var manifest = "https://github.com/" + Owner + "/" + Repository + "/releases/download/" + tag + "/version.json";
+            var routes = new[]
+            {
+                new { Url = ApiProxyBase + api, Api = true },
+                new { Url = ProxyUrl(manifest), Api = false },
+                new { Url = api, Api = true },
+                new { Url = manifest, Api = false },
+            };
+            foreach (var route in routes)
+            {
+                try
+                {
+                    var result = route.Api
+                        ? await QueryApiAsync(route.Url, TimeSpan.FromSeconds(8), true, apiClient)
+                        : await QueryManifestAsync(route.Url, TimeSpan.FromSeconds(8), true, manifestClient);
+                    if (result != null && result.Version == announced.Version
+                        && string.Equals(result.Tag, announced.Tag, StringComparison.OrdinalIgnoreCase)
+                        && result.TrustedDigests.Count > 0 && result.AssetUrls.Count > 0) return result;
+                    Log.Write("update verification metadata invalid: " + route.Url);
+                }
+                catch (Exception exception)
+                {
+                    Log.Write("update verification lookup failed: " + route.Url + " -> " + exception.Message);
+                }
+            }
+            return null;
+        }
+
+        private static async Task<ReleaseInfo> QueryManifestAsync(string url, TimeSpan timeout, bool trusted = false, HttpClient client = null)
         {
             using (var cancellation = new CancellationTokenSource(timeout))
-            using (var response = await Client.GetAsync(url, cancellation.Token))
+            using (var response = await (client ?? Client).GetAsync(url, cancellation.Token))
             {
                 if (!response.IsSuccessStatusCode)
                 {
@@ -302,10 +332,24 @@ namespace PiikRTC
                 }
                 var text = await response.Content.ReadAsStringAsync();
                 var root = SimpleJson.ParseObject(text);
-                var release = FromTag(GetString(root, "version"));
+                var rawVersion = GetString(root, "version");
+                var release = FromTag(rawVersion);
                 if (release == null) return null;
 
-                var exe = Path.GetFileName(GetString(root, "exe").Trim());
+                var rawExe = GetString(root, "exe").Trim();
+                var exe = Path.GetFileName(rawExe);
+                var digest = GetString(root, "exeSha256");
+                var expected = "Piik-RTC-v" + release.Version.ToString(3) + ".exe";
+                var hasDigest = Regex.IsMatch(rawVersion, @"\Av?\d+\.\d+\.\d+\z", RegexOptions.IgnoreCase)
+                    && string.Equals(rawExe, exe, StringComparison.Ordinal)
+                    && string.Equals(exe, expected, StringComparison.OrdinalIgnoreCase)
+                    && Regex.IsMatch(digest, @"\A[a-fA-F0-9]{64}\z");
+                if (trusted && !hasDigest) return null;
+                if (hasDigest)
+                {
+                    release.AssetUrls.Clear();
+                    release.TrustedDigests.Add(digest.ToLowerInvariant());
+                }
                 if (!string.IsNullOrWhiteSpace(exe) && exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
                 {
                     var asset = "https://github.com/" + Owner + "/" + Repository + "/releases/download/"
@@ -317,13 +361,13 @@ namespace PiikRTC
             }
         }
 
-        private static async Task<ReleaseInfo> QueryApiAsync(string url, TimeSpan timeout, bool trusted = false)
+        private static async Task<ReleaseInfo> QueryApiAsync(string url, TimeSpan timeout, bool trusted = false, HttpClient client = null)
         {
             using (var cancellation = new CancellationTokenSource(timeout))
             using (var request = new HttpRequestMessage(HttpMethod.Get, url))
             {
                 request.Headers.Accept.ParseAdd("application/vnd.github+json");
-                using (var response = await (trusted ? NoRedirectClient : Client).SendAsync(request, cancellation.Token))
+                using (var response = await (client ?? (trusted ? NoRedirectClient : Client)).SendAsync(request, cancellation.Token))
                 {
                     if (!response.IsSuccessStatusCode)
                     {
@@ -349,8 +393,11 @@ namespace PiikRTC
                             if (trusted)
                             {
                                 var digest = GetString(asset, "digest");
-                                var prefix = "https://github.com/" + Owner + "/" + Repository + "/releases/download/";
-                                if (!download.StartsWith(prefix, StringComparison.Ordinal) || !Regex.IsMatch(digest, @"\Asha256:[a-fA-F0-9]{64}\z")) continue;
+                                var canonical = "https://github.com/" + Owner + "/" + Repository + "/releases/download/"
+                                    + Uri.EscapeDataString(release.Tag) + "/" + Uri.EscapeDataString(name);
+                                if (!string.Equals(name, Path.GetFileName(name), StringComparison.Ordinal)
+                                    || !string.Equals(download, canonical, StringComparison.Ordinal)
+                                    || !Regex.IsMatch(digest, @"\Asha256:[a-fA-F0-9]{64}\z")) continue;
                                 release.TrustedDigests.Add(digest.Substring(7).ToLowerInvariant());
                             }
                             AddUnique(release.AssetUrls, download);

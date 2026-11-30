@@ -6,6 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../PiikRTC/UpdateIntegrity.cs" Link="UpdateIntegrity.cs" />
+    <Compile Include="../PiikRTC/UpdateChecker.cs" Link="UpdateChecker.cs" />
     <Compile Include="../PiikRTC/NativeComponent.cs" Link="NativeComponent.cs" />
     <Compile Include="../PiikRTC/ReleaseManifest.cs" Link="ReleaseManifest.cs" />
     <Compile Include="../PiikRTC/SimpleJson.cs" Link="SimpleJson.cs" />

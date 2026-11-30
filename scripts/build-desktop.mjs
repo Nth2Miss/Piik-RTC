@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import path from 'node:path';
@@ -114,11 +115,14 @@ if (embeddedServer) console.log(`内嵌服务端：${embeddedServer}`);
 
 mkdirSync(release, { recursive: true });
 const target = path.join(release, packageVersion ? `Piik-RTC-v${packageVersion}.exe` : 'Piik-RTC.exe');
-writeFileSync(target, readFileSync(hostExe));
+const executable = readFileSync(hostExe);
+writeFileSync(target, executable);
 const manifest = path.join(release, 'version.json');
 const writeManifest = native => writeFileSync(manifest, JSON.stringify({
   version: packageVersion,
   exe: path.basename(target),
+  exeSize: executable.length,
+  exeSha256: createHash('sha256').update(executable).digest('hex'),
   ...(native ? { native } : {}),
 }) + '\n');
 writeManifest();

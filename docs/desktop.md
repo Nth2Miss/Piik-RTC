@@ -20,8 +20,8 @@
 页面启动后通过桌面桥接读取 GitHub 最新 Release 元数据，与当前程序集版本比较；发现新版本时在应用内弹窗提示，并可直接下载安装。
 
 - 桌面端提供 `checkUpdate` / `installUpdate` 桥接操作，通过 `update-progress`、`update-error` 事件回传进度和错误，弹窗样式与网页前端一致。
-- 版本信息优先通过 `gh-proxy.org` 请求 GitHub Release API，失败后依次尝试官方 API 和旧版 `version.json` 等线路；下载会探测多个镜像并分段加速，全部不可用时回退 `github.com`。
-- 更新文件必须能从 GitHub 官方 API 取得 SHA-256 摘要并校验通过，否则不会安装。官方 API 不可用时需要到 GitHub Releases 手动下载。
+- 版本信息和程序摘要优先通过 `gh-proxy.org` 请求 GitHub Release API；失败后尝试代理的 `version.json`，再回退官方 API 和直连清单。下载会探测多个镜像并分段加速，全部不可用时回退 `github.com`。
+- 更新文件必须通过清单或 API 中的 SHA-256 和程序集版本校验，否则不会安装。通过代理获取摘要时，信任代理返回的摘要；SHA-256 不能阻止代理同时替换摘要和文件。
 - 更新文件下载到当前 exe 所在目录，程序需要放在有写权限的位置。
 - 右键菜单“检查更新…”会把请求交给页面显示结果；设置环境变量 `PIIK_DISABLE_UPDATE=1` 可以跳过启动检查。
 - 更新下载完成后直接启动新 exe（带上旧进程号和旧文件路径），新 exe 会等待旧进程退出、接管单实例锁并删除旧文件；只有直接启动失败时才回退到 PowerShell 辅助进程。旧快捷方式可能需要重新指向新文件。

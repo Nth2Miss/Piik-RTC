@@ -5,6 +5,7 @@ export function releaseNotes(text) {
   const manifest = JSON.parse(text);
   const native = manifest?.native;
   if (typeof manifest?.version !== 'string' || !manifest.version || typeof manifest.exe !== 'string' || !manifest.exe ||
+      !Number.isSafeInteger(manifest.exeSize) || manifest.exeSize <= 0 || !/^[a-fA-F0-9]{64}$/.test(manifest.exeSha256 || '') ||
       typeof native?.version !== 'string' || !native.version || typeof native.file !== 'string' || !native.file ||
       !Number.isSafeInteger(native.size) || native.size <= 0 || !/^[a-fA-F0-9]{64}$/.test(native.sha256 || '')) {
     throw new Error('桌面版本清单缺少版本或原生组件信息。');
