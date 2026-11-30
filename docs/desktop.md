@@ -17,10 +17,10 @@
 
 ## 自动更新
 
-页面启动后通过桌面桥接读取 GitHub Releases 的 `version.json`，与当前程序集版本比较；发现新版本时在应用内弹窗提示，并可直接下载安装。
+页面启动后通过桌面桥接读取 GitHub 最新 Release 元数据，与当前程序集版本比较；发现新版本时在应用内弹窗提示，并可直接下载安装。
 
 - 桌面端提供 `checkUpdate` / `installUpdate` 桥接操作，通过 `update-progress`、`update-error` 事件回传进度和错误，弹窗样式与网页前端一致。
-- 版本信息优先通过 `v4.gh-proxy.org` 获取，失败后回退 GitHub 直连；下载会探测多个镜像并分段加速，全部不可用时回退 `github.com`。
+- 版本信息优先通过 `gh-proxy.org` 请求 GitHub Release API，失败后依次尝试官方 API 和旧版 `version.json` 等线路；下载会探测多个镜像并分段加速，全部不可用时回退 `github.com`。
 - 更新文件必须能从 GitHub 官方 API 取得 SHA-256 摘要并校验通过，否则不会安装。官方 API 不可用时需要到 GitHub Releases 手动下载。
 - 更新文件下载到当前 exe 所在目录，程序需要放在有写权限的位置。
 - 右键菜单“检查更新…”会把请求交给页面显示结果；设置环境变量 `PIIK_DISABLE_UPDATE=1` 可以跳过启动检查。
@@ -84,7 +84,7 @@ npm run desktop:build:embed -- --server=https://piik.example.com
 
 内嵌地址会写入 exe 并在每次启动时强制生效：锁定启动时以 exe 内嵌地址为准，忽略 `config.json` 中已有的 `serverUrl`、`--server` 启动参数和 `PIIK_SERVER_URL` 环境变量，右键菜单只显示服务器信息，设置页也无法修改。同时会把地址写入 `%LOCALAPPDATA%\PiikRTC\server.lock`，因此自动更新替换为未内嵌地址的正式版后，新 exe 仍会读取该文件并继续锁定同一服务器。适合分发只连接自己服务器的客户端。`desktop:build:embed` 必须通过 `--server` 或 `PIIK_DEFAULT_SERVER_URL` 指定地址。
 
-版本号取自 `package.json`，构建时写入桌面程序集，并显示在网页帮助页和桌面服务器设置页。发布前先提升版本（例如 `npm version patch --no-git-tag-version`）。桌面端由手动触发的 `.github/workflows/desktop.yml` 构建：运行 `Desktop` workflow，输入必须与 `package.json` 版本一致，随后构建 `Piik-RTC-v<版本>.exe` 和 `version.json`、上传 artifact，并创建/更新 GitHub Release。
+版本号取自 `package.json`，构建时写入桌面程序集，并显示在网页帮助页和桌面服务器设置页。发布前先提升版本（例如 `npm version patch --no-git-tag-version`）。桌面端由手动触发的 `.github/workflows/desktop.yml` 构建：运行 `Desktop` workflow，输入必须与 `package.json` 版本一致，随后构建 `Piik-RTC-v<版本>.exe` 和 `version.json`、上传 artifact，并创建/更新 GitHub Release。工作流把版本清单写入 Release 说明中的隐藏注释，保留 `version.json` 附件供旧版客户端使用。
 
 构建流程：
 
@@ -93,7 +93,7 @@ npm run desktop:build:embed -- --server=https://piik.example.com
 3. `dotnet build` 构建 C# 主机；Costura 把 WebView2 托管 DLL 嵌入 exe，音频组件作为资源嵌入。
 4. 输出 `release/Piik-RTC-v<版本>.exe`（约 7.4 MB）和 `release/version.json`。
 
-发布工作流会额外生成 `release/native-volc-v<版本>.zip`（约 22 MB），并把版本、大小和 SHA-256 写入 `version.json` 的 `native` 段；桌面端进入火山房间前按需下载。
+发布工作流会额外生成 `release/native-volc-v<版本>.zip`（约 22 MB），并把版本、大小和 SHA-256 写入版本清单的 `native` 段；桌面端在火山房间内查询并按需下载。
 
 首次运行会把音频组件释放到 `%TEMP%\PiikRTC\audio\PiikAudio.exe`；WebView2 用户数据在 `%LOCALAPPDATA%\PiikRTC\WebView2`。
 

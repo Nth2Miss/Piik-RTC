@@ -38,7 +38,7 @@ npm run desktop:dev
 - 支持系统声音、按程序采集程序声音，以及共享系统声音时排除指定语音软件。过滤模式由桌面端 WASAPI 组件采集 PCM，再通过 `pushScreenAudioFrame` 送入原生 SDK；未开启过滤时仍使用 SDK 内部采集。
 - 原生统计只报告 SDK 提供的数据，不推断硬件编码状态。网页兼容新版原生 SDK 的主流发布事件，同时保留屏幕流订阅。
 - 原生组件按官方“按需集成”清单只分发 `VolcEngineRTC.dll`、`RTCFFmpeg.dll`、`openh264-4.dll`、`libEGL.dll`、`libGLESv2.dll`、`pthreadVC2.dll`，未压缩约59.5MiB，压缩包约22MiB；主程序约7.4MiB。`effect.dll`、`bdaudioeffect-mt.dll` 及 VP8/FDK AAC/NICO/FFmpeg 音频扩展不再复制。
-- 桌面端只在 Windows + `volc`/`volc2` 房间显示推荐安装提示：进房前的状态查询只读取本地安装信息，不等待 GitHub 版本清单，因此网络较差时不会卡在“列表变灰”；已安装或本次已获取过清单时弹窗询问，选择“暂不”仍可进房，之后点击“开始共享”时如果仍未安装会再次提示，共享设置里也保留手动安装入口。清单请求失败后进入 60 秒退避，避免反复卡住状态查询。安装流程从 GitHub Release 读取带 `native` 段的 `version.json`，优先通过 `v4.gh-proxy.org` 加速下载，失败回退 GitHub 直连；按清单中的大小和 SHA-256 校验后解压到 `%LOCALAPPDATA%\PiikRTC\native-volc\<版本>`，并清理旧版本。安装失败或跳过时回退 Web SDK。安装完成时如果媒体已经连接，会断开并重新连接一次以启用原生适配层。exe 同目录存在 `version.json` 和对应组件包时，会优先使用本地文件，便于本地构建测试。
+- 桌面端只在 Windows + `volc`/`volc2` 房间显示推荐安装提示：进房前的状态查询只读取本地安装信息，不等待 GitHub 版本清单，因此网络较差时不会卡在“列表变灰”；已安装或本次已获取过清单时弹窗询问，选择“暂不”仍可进房，之后点击“开始共享”时如果仍未安装会再次提示，共享设置里也保留手动安装入口。清单请求失败后进入 60 秒退避，避免反复卡住状态查询。房内优先通过 `gh-proxy.org` 请求 GitHub Release API，从 Release 说明中的版本信息读取 `native` 段；失败后尝试官方 API，并兼容旧版 Release 的 `version.json` 附件。组件包优先通过 `v4.gh-proxy.org` 加速下载，失败回退 GitHub 直连；按清单中的大小和 SHA-256 校验后解压到 `%LOCALAPPDATA%\PiikRTC\native-volc\<版本>`，并清理旧版本。安装失败或跳过时回退 Web SDK。安装完成时如果媒体已经连接，会断开并重新连接一次以启用原生适配层。exe 同目录存在 `version.json` 和对应组件包时，会优先使用本地文件，便于本地构建测试。
 - 发布工作流同时上传 exe、`native-volc-v<版本>.zip` 和 `version.json`。`npm run desktop:build:native` 仍生成 exe + `native-volc` 的离线包。自动更新只替换 exe；原生组件按上述按需流程独立安装和更新。
 - 原生进房和视频发布等待 SDK 状态确认，失败或超时会释放资源，不使用 Web 首次低帧率重发逻辑。
 

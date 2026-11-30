@@ -54,7 +54,8 @@ namespace PiikRTC
     {
         private const string Owner = "Nth2Miss";
         private const string Repository = "Piik-RTC";
-        private const string ApiUrl = "https://api.github.com/repos/" + Owner + "/" + Repository + "/releases/latest";
+        internal const string ApiUrl = "https://api.github.com/repos/" + Owner + "/" + Repository + "/releases/latest";
+        internal const string ApiProxyUrl = "https://gh-proxy.org/" + ApiUrl;
         private const string ReleasesLatestUrl = "https://github.com/" + Owner + "/" + Repository + "/releases/latest";
         private const string ReleasesAtomUrl = "https://github.com/" + Owner + "/" + Repository + "/releases.atom";
         private const string VersionManifestUrl = "https://github.com/" + Owner + "/" + Repository + "/releases/latest/download/version.json";
@@ -242,7 +243,21 @@ namespace PiikRTC
         {
             var errors = new List<string>();
 
-            // version.json is a release asset, so the accelerator can serve it.
+            try
+            {
+                var release = await QueryApiAsync(ApiProxyUrl, TimeSpan.FromSeconds(4));
+                if (release != null) return release;
+            }
+            catch (Exception exception) { errors.Add("proxy api: " + exception.Message); }
+
+            try
+            {
+                var release = await QueryApiAsync(ApiUrl, TimeSpan.FromSeconds(4));
+                if (release != null) return release;
+            }
+            catch (Exception exception) { errors.Add("api: " + exception.Message); }
+
+            // Older releases retain the manifest asset as a compatibility fallback.
             try
             {
                 var release = await QueryManifestAsync(ProxyUrl(VersionManifestUrl), TimeSpan.FromSeconds(8));
@@ -256,15 +271,6 @@ namespace PiikRTC
                 if (release != null) return release;
             }
             catch (Exception exception) { errors.Add("manifest: " + exception.Message); }
-
-            // The accelerator only serves resource downloads, but trying it first
-            // keeps API-compatible proxies working without changing the order.
-            try
-            {
-                var release = await QueryApiAsync(ProxyUrl(ApiUrl), TimeSpan.FromSeconds(4));
-                if (release != null) return release;
-            }
-            catch (Exception exception) { errors.Add("proxy api: " + exception.Message); }
 
             try
             {

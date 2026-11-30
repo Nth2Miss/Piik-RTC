@@ -90,7 +90,7 @@ namespace PiikRTC
         private static readonly TimeSpan FailureBackoff = TimeSpan.FromSeconds(60);
         private static int _installing;
 
-        private sealed class NativeMetadata
+        internal sealed class NativeMetadata
         {
             public string Version = "";
             public string Sdk = "";
@@ -313,24 +313,72 @@ namespace PiikRTC
             lock (CacheGate)
             {
                 cached = _cachedMetadata;
-                if (!force && cached != null && DateTime.UtcNow - _cachedAt < CacheDuration) return cached;
-                // GitHub may be unreachable; do not pay the full timeout on every
-                // status poll or room entry while the failure is fresh.
-                if (!force && cached == null && _failedAt != default && DateTime.UtcNow - _failedAt < FailureBackoff) return null;
+                if (ShouldUseCachedMetadata(force, cached != null, _cachedAt, _failedAt, DateTime.UtcNow)) return cached;
             }
 
             var errors = new List<string>();
-            foreach (var url in new[] { UpdateChecker.ProxyUrl(ManifestUrl), ManifestUrl })
+            var metadata = await FetchMetadataAsync(Client,
+                new[] { UpdateChecker.ApiProxyUrl, UpdateChecker.ApiUrl },
+                new[] { UpdateChecker.ProxyUrl(ManifestUrl), ManifestUrl }, errors);
+            if (metadata != null)
+            {
+                lock (CacheGate) { _cachedMetadata = metadata; _cachedAt = DateTime.UtcNow; _failedAt = default; }
+                return metadata;
+            }
+
+            lock (CacheGate) _failedAt = DateTime.UtcNow;
+            if (cached != null) return cached;
+            throw new InvalidOperationException(errors.Count == 0 ? "无法读取原生组件清单。" : string.Join("；", errors.Take(4)));
+        }
+
+        internal static bool ShouldUseCachedMetadata(bool force, bool hasCached, DateTime cachedAt, DateTime failedAt, DateTime now)
+        {
+            if (force) return false;
+            return (hasCached && now - cachedAt < CacheDuration)
+                || (failedAt != default && now - failedAt < FailureBackoff);
+        }
+
+        internal static async Task<NativeMetadata?> FetchMetadataAsync(HttpClient client, string[] apiUrls, string[] manifestUrls, List<string> errors)
+        {
+            foreach (var url in apiUrls)
+            {
+                try
+                {
+                    using (var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(4)))
+                    using (var request = new HttpRequestMessage(HttpMethod.Get, url))
+                    {
+                        request.Headers.Accept.ParseAdd("application/vnd.github+json");
+                        using (var response = await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellation.Token))
+                        {
+                            if (!response.IsSuccessStatusCode) throw new InvalidOperationException("HTTP " + (int)response.StatusCode);
+                            var manifest = ReleaseManifest.FromReleaseJson(await response.Content.ReadAsStringAsync());
+                            var metadata = ParseMetadata(manifest);
+                            if (metadata == null)
+                            {
+                                errors.Add(url + " -> Release 说明中没有有效的版本信息。");
+                                continue;
+                            }
+                            return metadata;
+                        }
+                    }
+                }
+                catch (Exception exception)
+                {
+                    errors.Add(url + " -> " + exception.Message);
+                }
+            }
+
+            // Existing releases and clients continue to use the version.json asset.
+            foreach (var url in manifestUrls)
             {
                 try
                 {
                     using (var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(8)))
-                    using (var response = await Client.GetAsync(url, HttpCompletionOption.ResponseContentRead, cancellation.Token))
+                    using (var response = await client.GetAsync(url, HttpCompletionOption.ResponseContentRead, cancellation.Token))
                     {
                         if (!response.IsSuccessStatusCode) throw new InvalidOperationException("HTTP " + (int)response.StatusCode);
                         var metadata = ParseMetadata(await response.Content.ReadAsStringAsync());
                         if (metadata == null) throw new InvalidOperationException("版本清单中没有 native 段。");
-                        lock (CacheGate) { _cachedMetadata = metadata; _cachedAt = DateTime.UtcNow; _failedAt = default; }
                         return metadata;
                     }
                 }
@@ -340,14 +388,17 @@ namespace PiikRTC
                 }
             }
 
-            lock (CacheGate) _failedAt = DateTime.UtcNow;
-            if (cached != null) return cached;
-            throw new InvalidOperationException(errors.Count == 0 ? "无法读取原生组件清单。" : string.Join("；", errors.Take(2)));
+            return null;
         }
 
         private static NativeMetadata? ParseMetadata(string text)
         {
-            var root = SimpleJson.ParseObject(text);
+            return ParseMetadata(SimpleJson.ParseObject(text));
+        }
+
+        private static NativeMetadata? ParseMetadata(Dictionary<string, object>? root)
+        {
+            if (root == null) return null;
             if (!root.TryGetValue("native", out var value) || !(value is Dictionary<string, object> native)) return null;
             var version = Text(native, "version");
             var file = Path.GetFileName(Text(native, "file"));

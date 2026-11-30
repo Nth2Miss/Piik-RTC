@@ -77,6 +77,9 @@ jobs:
           PIIK_SKIP_AUDIO_BUILD: ${{ steps.audio-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: npm run desktop:build -- --native-rtc
 
+      - name: Prepare release notes
+        run: node scripts/desktop-release-notes.mjs
+
       - name: Upload desktop artifact
         uses: actions/upload-artifact@v7
         with:
@@ -85,6 +88,7 @@ jobs:
             release/Piik-RTC-v${{ steps.version.outputs.version }}.exe
             release/native-volc-v${{ steps.version.outputs.version }}.zip
             release/version.json
+            release/release-notes.md
           if-no-files-found: error
           compression-level: 0
 
@@ -99,14 +103,37 @@ jobs:
           name: Piik-RTC-desktop-v${{ needs.build.outputs.version }}
           path: release
 
+      - name: Preserve existing release notes
+        id: release-notes
+        uses: actions/github-script@v9
+        env:
+          PIIK_RELEASE_TAG: v${{ needs.build.outputs.version }}
+        with:
+          script: |
+            const fs = require('fs');
+            let existing;
+            try {
+              const result = await github.rest.repos.getReleaseByTag({ ...context.repo, tag: process.env.PIIK_RELEASE_TAG });
+              existing = result.data.body || '';
+            } catch (error) {
+              if (error.status !== 404) throw error;
+              core.setOutput('generate', 'true');
+              return;
+            }
+            const metadata = fs.readFileSync('release/release-notes.md', 'utf8').trimEnd();
+            const body = existing.replace(/<!-- piik-version[\s\S]*?-->\s*/g, '').trimStart();
+            fs.writeFileSync('release/release-notes.md', metadata + (body ? '\n\n' + body : '') + '\n');
+            core.setOutput('generate', 'false');
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.build.outputs.version }}
           name: Piik-RTC v${{ needs.build.outputs.version }}
+          body_path: release/release-notes.md
           files: |
             release/Piik-RTC-v${{ needs.build.outputs.version }}.exe
             release/native-volc-v${{ needs.build.outputs.version }}.zip
             release/version.json
-          generate_release_notes: true
+          generate_release_notes: ${{ steps.release-notes.outputs.generate == 'true' }}
           fail_on_unmatched_files: true
