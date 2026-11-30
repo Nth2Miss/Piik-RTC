@@ -165,6 +165,10 @@ function RoomPage({ state, service, settings, edit, members, connection, capture
   const wide = state.preferences.wide;
   const native = useNativeComponent(state.room?.provider, () => service.activateNativeRtc());
   const [nativeSharePrompt, setNativeSharePrompt] = useState(false);
+  const [nativeUpdated, setNativeUpdated] = useState(false);
+  const [nativeUpdateDismissed, setNativeUpdateDismissed] = useState(false);
+  const updateNative = async () => { if (await native.update()) setNativeUpdated(true); };
+  const showNativeUpdate = (native.needsUpdate && !nativeUpdateDismissed) || nativeUpdated;
   const nativeProgressText = native.progress?.phase === 'downloading' ? `正在下载 ${native.progress.percent}%`
     : native.progress?.phase === 'verifying' ? '正在校验 SHA-256…'
     : native.progress?.phase === 'extracting' ? '正在安装…'
@@ -221,7 +225,11 @@ function RoomPage({ state, service, settings, edit, members, connection, capture
     try { if (document.pictureInPictureElement) await document.exitPictureInPicture(); else await video.requestPictureInPicture(); }
     catch { /* picture-in-picture is unavailable in this browser */ }
   };
-  return <><main className={`lr-room sw-room${wide ? ' is-wide' : ''}`}><div className="sw-room-heading"><div><h1>{state.room?.name}</h1><p>{state.room?.description || '每个人都可以分享，点击成员切换观看。'}</p></div><span className="sw-count">{state.members.length} 人在线 · {state.members.filter(person => person.sharing).length} 路共享</span></div>
+  return <><main className={`lr-room sw-room${wide ? ' is-wide' : ''}`}>{showNativeUpdate && <div className={`lr-notice sw-native-update${native.error ? ' is-bad' : nativeUpdated ? ' is-good' : ''}`} role="status">
+    <span className="lr-pill"><Glyph name={native.error ? 'alert' : nativeUpdated ? 'check' : 'arrowDown'}/>{native.error ? `火山原生组件更新失败：${native.error}` : nativeUpdated ? `火山原生组件已更新到 ${native.status?.installedVersion || native.status?.latestVersion}，重启桌面端后生效。` : native.installing ? `正在更新火山原生组件 ${native.progress?.percent ?? 0}%…` : `火山原生组件有新版本 ${native.status?.latestVersion}，更新后需重启桌面端。`}</span>
+    {!native.installing && !nativeUpdated && <button className="lr-btn is-dense is-quiet" onClick={() => void updateNative()}>更新</button>}
+    {!native.installing && <button className="lr-btn is-dense is-quiet" onClick={() => { setNativeUpdateDismissed(true); setNativeUpdated(false); }} aria-label="关闭提醒"><Glyph name="x"/></button>}
+  </div>}<div className="sw-room-heading"><div><h1>{state.room?.name}</h1><p>{state.room?.description || '每个人都可以分享，点击成员切换观看。'}</p></div><span className="sw-count">{state.members.length} 人在线 · {state.members.filter(person => person.sharing).length} 路共享</span></div>
     <div className="lr-scene"><StageTv label="共享画面" live={!!state.video} indicator={<span className={`sw-tv-lamp${state.connected ? ' is-live' : ''}`} aria-label={state.connection}/>}>
       <VideoSurface state={state} paused={paused} service={service}/>{!state.video && <StageOverlay icon={state.connecting ? 'loader' : 'tv'} comic={state.connecting ? 'signal-connecting' : 'waiting-for-host'} waiting={state.connecting} message={state.connecting ? '正在连接媒体…' : selected ? `${selected.name} 暂未共享画面` : '等待大家分享画面'}/>}
       <div className="sw-playback"><span className="sw-watching">{state.video ? `${paused ? '已暂停' : '正在观看'} · ${selected?.name || '共享画面'}${state.selected === state.uid ? '（你）' : ''}` : '选择下方成员，切换共享画面'}</span><div className="sw-playback-tools">
