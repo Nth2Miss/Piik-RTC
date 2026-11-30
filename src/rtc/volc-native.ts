@@ -24,12 +24,32 @@ export class VolcNativeAdapter implements RtcAdapter {
   private events: RtcEventSink;
   private command: Command;
   private frameConsumers = new Map<string, (frame: VideoFrame) => void>();
+  private rawConsumers = new Map<string, (frame: VideoFrame) => void>();
+  private detachFrames?: () => void;
+  private static activeAdapter?: VolcNativeAdapter;
   constructor(events: RtcEventSink, command: Command) {
     this.events = events; this.command = command;
-    desktopBridge?.onNativeFrame?.(({ frame, stream }) => {
+    VolcNativeAdapter.activeAdapter = this;
+    this.listenFrames();
+  }
+  // Only the newest adapter consumes host frames: a stale adapter would close
+  // frames before the active one sees them.
+  private listenFrames() {
+    if (this.detachFrames) return;
+    const offNative = desktopBridge?.onNativeFrame?.(({ frame, stream }) => {
+      if (VolcNativeAdapter.activeAdapter !== this) return;
       const consumer = this.frameConsumers.get(stream);
       if (consumer) consumer(frame); else frame.close();
     });
+    // The host captures the local share with WGC and pushes those frames into
+    // the SDK as an external video source. Those frames do not reliably reach the
+    // SDK's local sink, so the preview consumes the host frames directly.
+    const offRaw = desktopBridge?.onVideoFrameRaw?.(({ frame }) => {
+      if (VolcNativeAdapter.activeAdapter !== this) return;
+      const consumer = this.rawConsumers.get('local');
+      if (consumer) consumer(frame); else frame.close();
+    });
+    this.detachFrames = () => { offNative?.(); offRaw?.(); };
   }
   static async create(events: RtcEventSink) {
     if (!desktopBridge?.nativeRtc) return undefined;
@@ -109,6 +129,8 @@ export class VolcNativeAdapter implements RtcAdapter {
     }
   }
   async join(appId: string | number, room: string, token: string, uid: number) {
+    VolcNativeAdapter.activeAdapter = this;
+    this.listenFrames();
     this.active = true; this.revision++;
     this.events.emit('connection-state-change','CONNECTING');
     this.pollTimer = setInterval(() => { void this.poll(); },100);
@@ -122,10 +144,13 @@ export class VolcNativeAdapter implements RtcAdapter {
     this.users.forEach(user => {user.videoTrack?.stop();user.audioTrack?.stop();});
     await desktopBridge?.stopAudio?.().catch(() => {});
     await this.request('leave');
+    if (VolcNativeAdapter.activeAdapter === this) VolcNativeAdapter.activeAdapter = undefined;
+    this.detachFrames?.(); this.detachFrames = undefined;
+    this.frameConsumers.clear(); this.rawConsumers.clear();
     this.users.clear(); this.remote = {}; this.local = {}; this.output.clear();
     this.events.emit('connection-state-change','DISCONNECTED');
   }
-  private frameTrack(stream: string): FrameTrack {
+  private frameTrack(stream: string, source: 'native' | 'raw' = 'native'): FrameTrack {
     let generator: MediaStreamTrackGenerator | undefined;
     let writer: WritableStreamDefaultWriter<VideoFrame> | undefined;
     let view: BrowserVideoTrack | undefined;
@@ -133,6 +158,10 @@ export class VolcNativeAdapter implements RtcAdapter {
     let latest: VideoFrame | null = null;
     let writing = false;
     let closed = false;
+    const raw = source === 'raw';
+    const consumers = raw ? this.rawConsumers : this.frameConsumers;
+    let lastRawAt = 0;
+    let localSink = false;
     const ensureGenerator = () => {
       if (!generator) {
         generator = new MediaStreamTrackGenerator({ kind:'video' });
@@ -154,10 +183,24 @@ export class VolcNativeAdapter implements RtcAdapter {
         writing = false;
       })();
     };
-    const render = (visible: boolean) => { void this.request('render',{streamId:stream,visible}).catch(() => {}); };
+    // The local preview comes from the host capture. The SDK's local sink only
+    // carries frames when the SDK captures internally (PIIK_NATIVE_INTERNAL or
+    // a WGC failure), so it stays off while host frames keep arriving.
+    const consumeNative = (frame: VideoFrame) => {
+      if (raw && Date.now() - lastRawAt < 2000) { frame.close(); return; }
+      consume(frame);
+    };
+    const consumeRaw = (frame: VideoFrame) => { lastRawAt = Date.now(); consume(frame); };
+    const sink = (visible: boolean) => {
+      if (!raw || localSink === visible) return;
+      localSink = visible;
+      void this.request('render',{streamId:'',visible}).catch(() => { localSink = !visible; });
+    };
+    const render = (visible: boolean) => { if (!raw) void this.request('render',{streamId:stream,visible}).catch(() => {}); };
     const unsubscribe = () => {
       clearInterval(timer); timer = undefined;
-      this.frameConsumers.delete(stream);
+      consumers.delete(stream);
+      if (raw) this.frameConsumers.delete('');
       if (latest) latest.close();
       latest = null;
     };
@@ -171,15 +214,20 @@ export class VolcNativeAdapter implements RtcAdapter {
         if (closed) return;
         view ??= browserVideoTrack(ensureGenerator());
         view.play(container, options);
-        this.frameConsumers.set(stream, consume);
+        if (raw) { this.rawConsumers.set(stream, consumeRaw); this.frameConsumers.set('', consumeNative); }
+        else consumers.set(stream, consume);
         render(true);
         clearInterval(timer);
-        timer = setInterval(() => { if (this.frameConsumers.has(stream)) render(true); },1000);
+        timer = setInterval(() => {
+          if (!(raw ? this.rawConsumers.has(stream) : consumers.has(stream))) return;
+          if (raw) sink(Date.now() - lastRawAt > 2000); else render(true);
+        },1000);
       },
       stop: () => {
         unsubscribe();
         view?.stop();
         render(false);
+        sink(false);
       },
       close: () => {
         if (closed) return;
@@ -189,6 +237,7 @@ export class VolcNativeAdapter implements RtcAdapter {
         void writer?.abort().catch(() => {});
         writer = undefined; generator = undefined;
         render(false);
+        sink(false);
       },
     };
     return track;
@@ -196,8 +245,11 @@ export class VolcNativeAdapter implements RtcAdapter {
   async capture(selection: CaptureSelection, preferences: Preferences): Promise<CapturedScreen> {
     const config = encoderConfig(preferences);
     const size = await this.request('prepare',{sourceId:selection.sourceId,width:config.width || 7680,height:config.height || 4320});
+    // Bind the local sink before publishing so the internal-capture fallback can
+    // render a preview; frames stay gated off until the host pipeline is absent.
+    await this.request('render',{streamId:'',visible:false}).catch(() => {});
     let closed = false;
-    const preview = this.frameTrack('');
+    const preview = this.frameTrack('local', 'raw');
     const track: BrowserLocalVideoTrack = {
       trackMediaType:'video',get enabled() {return !closed;},
       getMediaStreamTrack() { return preview.getMediaStreamTrack(); },
@@ -236,7 +288,12 @@ export class VolcNativeAdapter implements RtcAdapter {
       if (user.streamId === streamId && user.publicationRevision === revision) await this.request('subscribe',{streamId,kind,enabled:false});
       return;
     }
-    if (kind === 'video') user.videoTrack = this.videoTrack(streamId);
+    if (kind === 'video') {
+      user.videoTrack = this.videoTrack(streamId);
+      // A static publisher only encodes an IDR when a new frame arrives; ask the
+      // SDK explicitly instead of leaving the viewer black until the source moves.
+      setTimeout(() => { void this.request('keyframe',{streamId}).catch(() => {}); }, 250);
+    }
     else {
       let volume = 80;
       const apply = (value: number) => { if (this.active && this.users.get(Number(user.uid)) === user && user.streamId === streamId && user.publicationRevision === revision) void this.request('volume',{volume:value}).catch(() => {}); };

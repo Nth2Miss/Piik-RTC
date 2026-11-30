@@ -150,6 +150,7 @@ namespace PiikRTC
                     return Ok(stopResult);
                 case "token": return Ok(Token(Bridge.GetString(args, "token")));
                 case "subscribe": return Ok(Subscribe(Bridge.GetString(args, "streamId"), Bridge.GetString(args, "kind") == "audio" ? 1 : 0, Bridge.GetBool(args, "enabled") ? 1 : 0));
+                case "keyframe": return Ok(RequestKeyFrame(Bridge.GetString(args, "streamId")));
                 case "volume": return Ok(Volume(Math.Max(0, Math.Min(100, Bridge.GetInt(args, "volume")))));
                 case "render":
                     var streamId = Bridge.GetString(args, "streamId");
@@ -352,6 +353,7 @@ namespace PiikRTC
         [DllImport("PiikVolc.dll", EntryPoint = "piik_volc_activation_hooks_installed", CallingConvention = CallingConvention.Cdecl)] private static extern int ActivationHooksInstalled();
         [DllImport("PiikVolc.dll", EntryPoint = "piik_volc_token", CallingConvention = CallingConvention.Cdecl)] private static extern int Token(string token);
         [DllImport("PiikVolc.dll", EntryPoint = "piik_volc_subscribe", CallingConvention = CallingConvention.Cdecl)] private static extern int Subscribe(string stream, int audio, int enabled);        [DllImport("PiikVolc.dll", EntryPoint = "piik_volc_volume", CallingConvention = CallingConvention.Cdecl)] private static extern int Volume(int volume);
+        [DllImport("PiikVolc.dll", EntryPoint = "piik_volc_request_key_frame", CallingConvention = CallingConvention.Cdecl)] private static extern int RequestKeyFrame(string stream);
         [DllImport("PiikVolc.dll", EntryPoint = "piik_volc_poll", CallingConvention = CallingConvention.Cdecl)] private static extern int Poll([Out] byte[] buffer, int capacity);
     }
 }

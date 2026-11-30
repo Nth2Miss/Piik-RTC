@@ -110,6 +110,7 @@ namespace PiikRTC
         private readonly int _requestedHeight;
         private readonly int _fps;
         private readonly bool _captureCursor;
+        private readonly bool _repeatIdle;
         private readonly Action<RawVideoFrame> _onFrame;
         private readonly Action<VideoEndedInfo> _onEnded;
         private readonly Stopwatch _clock = Stopwatch.StartNew();
@@ -152,6 +153,14 @@ namespace PiikRTC
         private int _d3dActiveLogged;
         private int _d3dFallbackLogged;
         private System.Threading.Timer _stats;
+        private System.Threading.Timer _idleRepeat;
+        private byte[] _lastFrameBytes;
+        private int _lastFrameLength;
+        private int _lastFrameStride;
+        private int _lastFrameWidth;
+        private int _lastFrameHeight;
+        private long _lastFrameAt;
+        private long _lastRepeatAt;
         private IDirect3DDevice _device;
         private GraphicsCaptureItem _item;
         private Direct3D11CaptureFramePool _framePool;
@@ -166,13 +175,14 @@ namespace PiikRTC
         public int Height { get; private set; }
 
         public WgcCapture(DesktopSource source, int width, int height, int fps,
-            Action<RawVideoFrame> onFrame, Action<VideoEndedInfo> onEnded, bool captureCursor = true)
+            Action<RawVideoFrame> onFrame, Action<VideoEndedInfo> onEnded, bool captureCursor = true, bool repeatIdle = false)
         {
             _source = source ?? throw new ArgumentNullException(nameof(source));
             _requestedWidth = width;
             _requestedHeight = height;
             _fps = Math.Max(1, Math.Min(60, fps));
             _captureCursor = captureCursor;
+            _repeatIdle = repeatIdle;
             _onFrame = onFrame ?? throw new ArgumentNullException(nameof(onFrame));
             _onEnded = onEnded ?? throw new ArgumentNullException(nameof(onEnded));
         }
@@ -204,6 +214,10 @@ namespace PiikRTC
             _session.StartCapture();
             _watchdog = new System.Threading.Timer(Watchdog, null, 500, 500);
             _stats = new System.Threading.Timer(LogStats, null, 2000, 2000);
+            // WGC only delivers frames when the source changes. A static desktop
+            // would otherwise leave subscribers without a frame to encode as the
+            // first keyframe, and the local preview without any frame at all.
+            if (_repeatIdle) _idleRepeat = new System.Threading.Timer(RepeatLastFrame, null, 500, 500);
         }
 
         private IDirect3DDevice CreateDevice()
@@ -727,26 +741,8 @@ namespace PiikRTC
                     var bytes = RentBuffer(length);
                     if (bytes == null) return;
                     Marshal.Copy(data.Scan0, bytes, 0, length);
-                    Interlocked.Increment(ref _framesEmitted);
-                    try
-                    {
-                        _onFrame(new RawVideoFrame
-                        {
-                            Data = bytes,
-                            Length = length,
-                            Width = Width,
-                            Height = Height,
-                            Stride = stride,
-                            Sequence = _sequence++,
-                            TimestampUs = (long)(_clock.Elapsed.TotalMilliseconds * 1000),
-                            Release = () => ReturnBuffer(bytes),
-                        });
-                    }
-                    catch
-                    {
-                        ReturnBuffer(bytes);
-                        throw;
-                    }
+                    try { Publish(bytes, length, Width, Height, stride); }
+                    catch { ReturnBuffer(bytes); throw; }
                 }
                 finally { output.UnlockBits(data); }
             }
@@ -794,18 +790,7 @@ namespace PiikRTC
                     }
                     finally { handle.Free(); }
                 }
-                Interlocked.Increment(ref _framesEmitted);
-                _onFrame(new RawVideoFrame
-                {
-                    Data = bytes,
-                    Length = length,
-                    Width = Width,
-                    Height = Height,
-                    Stride = stride,
-                    Sequence = _sequence++,
-                    TimestampUs = (long)(_clock.Elapsed.TotalMilliseconds * 1000),
-                    Release = () => ReturnBuffer(bytes),
-                });
+                Publish(bytes, length, Width, Height, stride);
             }
             catch
             {
@@ -838,18 +823,7 @@ namespace PiikRTC
                     }
                 }
                 finally { handle.Free(); }
-                Interlocked.Increment(ref _framesEmitted);
-                _onFrame(new RawVideoFrame
-                {
-                    Data = bytes,
-                    Length = length,
-                    Width = Width,
-                    Height = Height,
-                    Stride = stride,
-                    Sequence = _sequence++,
-                    TimestampUs = (long)(_clock.Elapsed.TotalMilliseconds * 1000),
-                    Release = () => ReturnBuffer(bytes),
-                });
+                Publish(bytes, length, Width, Height, stride);
             }
             catch
             {
@@ -857,6 +831,72 @@ namespace PiikRTC
                 throw;
             }
         }
+
+        /// <summary>
+        /// Hands a captured frame to the host. When the source goes idle the last
+        /// frame is retained (without copying) so it can be repeated.
+        /// </summary>
+        private void Publish(byte[] bytes, int length, int width, int height, int stride)
+        {
+            Interlocked.Increment(ref _framesEmitted);
+            var timestamp = TimestampUs();
+            _onFrame(new RawVideoFrame
+            {
+                Data = bytes,
+                Length = length,
+                Width = width,
+                Height = height,
+                Stride = stride,
+                Sequence = _sequence++,
+                TimestampUs = timestamp,
+                Release = _repeatIdle ? null : (Action)(() => ReturnBuffer(bytes)),
+            });
+            if (!_repeatIdle) return;
+            var previous = _lastFrameBytes;
+            _lastFrameBytes = bytes;
+            _lastFrameLength = length;
+            _lastFrameStride = stride;
+            _lastFrameWidth = width;
+            _lastFrameHeight = height;
+            _lastFrameAt = timestamp;
+            if (previous != null) ReturnBuffer(previous);
+        }
+
+        /// <summary>
+        /// Repeats the last frame while the captured source is static. Without a
+        /// new input frame the SDK cannot answer a subscriber's keyframe request,
+        /// so a static share would stay black until the source changes.
+        /// </summary>
+        private void RepeatLastFrame(object state)
+        {
+            if (!_running || !_repeatIdle) return;
+            lock (_gate)
+            {
+                if (!_running || _lastFrameBytes == null) return;
+                var now = TimestampUs();
+                if (now - _lastFrameAt < 700_000 || now - _lastRepeatAt < 500_000) return;
+                _lastRepeatAt = now;
+                try
+                {
+                    _onFrame(new RawVideoFrame
+                    {
+                        Data = _lastFrameBytes,
+                        Length = _lastFrameLength,
+                        Width = _lastFrameWidth,
+                        Height = _lastFrameHeight,
+                        Stride = _lastFrameStride,
+                        Sequence = _sequence++,
+                        TimestampUs = now,
+                        Release = null,
+                    });
+                }
+                catch { /* a failed repeat must never stop the capture */ }
+            }
+        }
+
+        // Timestamps use one process-wide clock so reopening a share does not
+        // restart them at zero, which the SDK reports as a cadence warning.
+        private static long TimestampUs() => (long)(Stopwatch.GetTimestamp() * (1_000_000.0 / Stopwatch.Frequency));
 
         private void EnsureSourceBitmap(int width, int height)
         {
@@ -942,6 +982,8 @@ namespace PiikRTC
             Interlocked.Exchange(ref _workers, null);
             var watchdog = Interlocked.Exchange(ref _watchdog, null);
             watchdog?.Dispose();
+            var idle = Interlocked.Exchange(ref _idleRepeat, null);
+            idle?.Dispose();
             var pool = Interlocked.Exchange(ref _framePool, null);
             if (pool != null)
             {
@@ -952,6 +994,7 @@ namespace PiikRTC
             try { session?.Dispose(); } catch { }
             lock (_gate)
             {
+                if (_lastFrameBytes != null) { ReturnBuffer(_lastFrameBytes); _lastFrameBytes = null; }
                 _targetGraphics?.Dispose();
                 _targetGraphics = null;
                 _target?.Dispose();

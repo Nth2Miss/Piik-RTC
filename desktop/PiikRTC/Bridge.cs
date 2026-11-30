@@ -396,7 +396,7 @@ namespace PiikRTC
                 && (push || SupportsSharedBuffers());
             if (wantRaw)
             {
-                var capture = new WgcCapture(_selected, width, height, fps, PostRawFrame, EndVideo);
+                var capture = new WgcCapture(_selected, width, height, fps, PostRawFrame, EndVideo, captureCursor: true, repeatIdle: push);
                 try
                 {
                     capture.Start();
@@ -467,10 +467,12 @@ namespace PiikRTC
                 int result;
                 try { result = _nativeRtc.PushVideo(frame); }
                 catch { result = -1; }
-                finally { frame.Release?.Invoke(); }
                 if (result == -202) Interlocked.Increment(ref _nativePushWarn);
                 else if (result < 0 && result != -1000) Interlocked.Increment(ref _nativePushError);
                 else if (result >= 0) Interlocked.Increment(ref _nativePushOk);
+                // The WGC frame is retained by the capture for idle repeats, so it
+                // is still valid when the preview copy runs on the UI thread.
+                PostPreviewFrame(frame);
                 return;
             }
             if (Interlocked.Increment(ref _pendingRawFrames) > 2)
@@ -498,6 +500,33 @@ namespace PiikRTC
                     frame.Release?.Invoke();
                     Interlocked.Decrement(ref _pendingRawFrames);
                 }
+            }, null);
+        }
+
+        /// <summary>
+        /// Delivers the captured frame to the page for the local share preview.
+        /// The SDK's local sink does not reliably deliver externally pushed frames,
+        /// so the preview consumes the host capture instead.
+        /// </summary>
+        private void PostPreviewFrame(RawVideoFrame frame)
+        {
+            if (!_nativeVideo) return;
+            if (Interlocked.Increment(ref _pendingRawFrames) > 2)
+            {
+                Interlocked.Decrement(ref _pendingRawFrames);
+                Interlocked.Increment(ref _rawDroppedPending);
+                return;
+            }
+            if (_uiContext == null)
+            {
+                try { ShareRawFrame(frame); }
+                finally { Interlocked.Decrement(ref _pendingRawFrames); }
+                return;
+            }
+            _uiContext.Post(_ =>
+            {
+                try { ShareRawFrame(frame); }
+                finally { Interlocked.Decrement(ref _pendingRawFrames); }
             }, null);
         }
 

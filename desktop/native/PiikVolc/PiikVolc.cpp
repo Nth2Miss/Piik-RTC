@@ -330,7 +330,9 @@ API int __cdecl piik_volc_push_video(const void* data, int stride, int width, in
 API void __cdecl piik_volc_set_frame_callback(PiikFrameCallback callback) { frameCallback = callback; }
 API int __cdecl piik_volc_enable_local_frames(int enabled) {
   localFrames = enabled != 0;
-  if (!enabled || !engine) return 0;
+  if (!engine) return 0;
+  // Bind the sink even while frames are gated off: the preview starts after the
+  // first frames were published and would otherwise miss the capture pipeline.
   if (!localSink) localSink.reset(new FrameSink(""));
   if (!localSinkRegistered) {
     bytertc::LocalVideoSinkConfig config{};
@@ -388,6 +390,12 @@ API int __cdecl piik_volc_push_audio(const void* data, int length, int sampleRat
 API int __cdecl piik_volc_subscribe(const char* stream, int audio, int subscribe) {
   if (!room) return -1;
   return audio ? room->subscribeStreamAudio(stream, subscribe != 0) : room->subscribeStreamVideo(stream, subscribe != 0);
+}
+// Subscribers otherwise wait for the publisher's next input frame before any
+// keyframe can be produced; a static share would stay black until it changes.
+API int __cdecl piik_volc_request_key_frame(const char* stream) {
+  if (!engine || !stream || !*stream) return -1;
+  return engine->requestRemoteVideoKeyFrame(stream);
 }
 API int __cdecl piik_volc_volume(int volume) { return engine ? engine->setPlaybackVolume(volume) : -1; }
 API int __cdecl piik_volc_render(const char* stream, long long parent, int x, int y, int width, int height, int fit, int visible) {

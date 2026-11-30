@@ -80,3 +80,14 @@ test('原生 SDK 进房失败释放连接，不把失败报告成媒体已连接
   await assert.rejects(adapter.join('app','room','fake-token',7),/连接失败/);
   assert.equal(calls.some(call=>call.operation==='leave'),true);
 });
+
+test('原生订阅视频后请求关键帧，静态发布端也能尽快出画', async t => {
+  const {adapter,queue,calls} = fixture(t);
+  await adapter.join('app','room','fake-token',7);
+  queue.push({type:'publication',uid:'8',streamId:'stream-8',kind:'video',published:true});
+  await new Promise(resolve=>setTimeout(resolve,150));
+  await adapter.subscribe(adapter.remoteUsers[0],'video');
+  await new Promise(resolve=>setTimeout(resolve,350));
+  assert.equal(calls.some(call=>call.operation==='keyframe'&&call.streamId==='stream-8'),true);
+});
+
