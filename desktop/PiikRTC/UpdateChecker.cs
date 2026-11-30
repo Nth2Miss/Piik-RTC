@@ -21,11 +21,13 @@ namespace PiikRTC
     {
         public readonly int Percent;
         public readonly long BytesPerSecond;
+        public readonly string Phase;
 
-        public DownloadProgress(int percent, long bytesPerSecond)
+        public DownloadProgress(int percent, long bytesPerSecond, string phase = "")
         {
             Percent = percent;
             BytesPerSecond = bytesPerSecond;
+            Phase = phase;
         }
     }
 
@@ -152,6 +154,9 @@ namespace PiikRTC
                     if (release == null) throw new InvalidOperationException("请先检查更新。");
                     Log.Write("update install begin: version=" + release.Version + " target=" + TargetPath(release));
                     var path = await DownloadAsync(release, TargetPath(release), progress, CancellationToken.None);
+                    // The optional native runtime is installed separately; keep it on
+                    // the same release instead of asking for a second manual update.
+                    await UpdateNativeComponentAsync(progress);
                     progress?.Report(new DownloadProgress(100, 0));
                     void Restart()
                     {
@@ -176,6 +181,26 @@ namespace PiikRTC
                 }
             });
             return true;
+        }
+
+        private static async Task UpdateNativeComponentAsync(IProgress<DownloadProgress> progress)
+        {
+            try
+            {
+                using (var cancellation = new CancellationTokenSource(TimeSpan.FromMinutes(10)))
+                {
+                    var updated = await NativeComponent.UpdateInstalledAsync(
+                        new Progress<NativeComponentProgress>(value => progress?.Report(new DownloadProgress(
+                            value.Phase == "done" ? 100 : Math.Max(0, Math.Min(99, value.Percent)), 0, "native"))),
+                        cancellation.Token);
+                    Log.Write(updated ? "native component updated with the executable" : "native component update skipped");
+                }
+            }
+            catch (Exception exception)
+            {
+                // The component is optional; never hold back the executable update.
+                Log.Write("native component update failed: " + exception.Message);
+            }
         }
 
         private static UpdateStatus Failed(Version current, string message)

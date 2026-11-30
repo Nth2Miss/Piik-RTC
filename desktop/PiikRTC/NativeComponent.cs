@@ -195,6 +195,36 @@ namespace PiikRTC
             finally { Interlocked.Exchange(ref _installing, 0); }
         }
 
+        /// <summary>
+        /// Brings an already installed component to the manifest version. Returns
+        /// false when the component is absent, bundled with the executable, already
+        /// current, or unavailable; the caller keeps going with the executable
+        /// update either way.
+        /// </summary>
+        public static async Task<bool> UpdateInstalledAsync(IProgress<NativeComponentProgress>? progress, CancellationToken token)
+        {
+            var installed = ResolveDirectory();
+            if (installed == null || string.Equals(installed, BundledDirectory, StringComparison.OrdinalIgnoreCase)) return false;
+            try
+            {
+                var status = await GetStatusAsync(false);
+                if (!status.Supported || !status.Available || !status.UpdateAvailable) return false;
+                if (Interlocked.Exchange(ref _installing, 1) != 0) return false;
+                try
+                {
+                    Log.Write("native component auto update: " + status.InstalledVersion + " -> " + status.LatestVersion);
+                    await InstallCoreAsync(progress, token);
+                }
+                finally { Interlocked.Exchange(ref _installing, 0); }
+                return true;
+            }
+            catch (Exception exception)
+            {
+                Log.Write("native component auto update failed: " + exception.Message);
+                return false;
+            }
+        }
+
         private static async Task<NativeComponentStatus> InstallCoreAsync(IProgress<NativeComponentProgress>? progress, CancellationToken token)
         {
             var metadata = await GetMetadataAsync(true);

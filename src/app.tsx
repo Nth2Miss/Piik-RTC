@@ -420,6 +420,7 @@ type UpdateDialog = { kind:'available'; status:DesktopUpdateStatus } | { kind:'i
 const updateSpeed = (bytes:number) => bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB/s` : bytes > 0 ? `${Math.max(1, Math.round(bytes / 1024))} KB/s` : '';
 const updateProgressText = (progress?:DesktopUpdateProgress) => {
   if (!progress) return '正在准备下载…';
+  if (progress.phase === 'native') return progress.percent >= 100 ? '原生组件已更新，正在重启…' : `正在更新火山原生组件 ${Math.round(progress.percent)}%`;
   if (progress.phase === 'starting' || progress.percent >= 100) return '下载完成，正在重启…';
   if (progress.percent < 0) return '正在选择更新线路…';
   const speed = updateSpeed(progress.bytesPerSecond);

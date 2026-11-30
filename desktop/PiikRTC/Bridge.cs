@@ -302,7 +302,7 @@ namespace PiikRTC
                         new Progress<DownloadProgress>(value => Post(new Dictionary<string, object>
                         {
                             ["type"] = "update-progress",
-                            ["phase"] = value.Percent < 0 ? "preparing" : value.Percent >= 100 ? "starting" : "downloading",
+                            ["phase"] = value.Phase.Length > 0 ? value.Phase : value.Percent < 0 ? "preparing" : value.Percent >= 100 ? "starting" : "downloading",
                             ["percent"] = value.Percent,
                             ["bytesPerSecond"] = value.BytesPerSecond,
                         })),
