@@ -1,7 +1,6 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <dwmapi.h>
-#include <imm.h>
 #include <shellapi.h>
 #include <objbase.h>
 #include <algorithm>
@@ -37,6 +36,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SIZE:
       if (g_app && wp != SIZE_MINIMIZED) {
         g_app->resize(LOWORD(lp), HIWORD(lp));
+      } else if (g_app && wp == SIZE_MINIMIZED) {
+        g_app->reposition_native_input();
       }
       return 0;
     case WM_DPICHANGED: {
@@ -64,7 +65,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_SETCURSOR:
       if (g_app && LOWORD(lp) == HTCLIENT) {
-        SetCursor(LoadCursorW(nullptr, g_app->is_over_button() ? IDC_HAND : IDC_ARROW));
+        LPCWSTR cursor = g_app->is_over_input() ? IDC_IBEAM : (g_app->is_over_button() ? IDC_HAND : IDC_ARROW);
+        SetCursor(LoadCursorW(nullptr, cursor));
         return TRUE;
       }
       break;
@@ -96,18 +98,20 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_app->on_mouse_wheel(delta);
       }
       return 0;
-    case WM_IME_STARTCOMPOSITION:
-      if (g_app && g_app->wants_text_input()) {
-        HIMC imc = ImmGetContext(hwnd);
-        if (imc) {
-          RECT r = g_app->ime_caret_rect();
-          COMPOSITIONFORM cf{};
-          cf.dwStyle = CFS_POINT;
-          cf.ptCurrentPos.x = r.left;
-          cf.ptCurrentPos.y = r.bottom;
-          ImmSetCompositionWindow(imc, &cf);
-          ImmReleaseContext(hwnd, imc);
-        }
+    case WM_ACTIVATE:
+      if (g_app) g_app->on_main_activated(wp, reinterpret_cast<HWND>(lp));
+      break;
+    case WM_SETFOCUS:
+      if (g_app) g_app->on_main_focus();
+      return 0;
+    case WM_MOVE:
+      if (g_app) g_app->reposition_native_input();
+      break;
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORSTATIC:
+      if (g_app) {
+        LRESULT res = g_app->on_ctlcolor_edit(reinterpret_cast<HDC>(wp), reinterpret_cast<HWND>(lp));
+        if (res != 0) return res;
       }
       break;
     case WM_CHAR:
@@ -130,7 +134,13 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       return 0;
     case WM_COMMAND:
-      if (g_app) g_app->on_command(LOWORD(wp));
+      if (g_app) {
+        if (lp != 0 && HIWORD(wp) == EN_CHANGE) {
+          g_app->on_native_edit_change(reinterpret_cast<HWND>(lp));
+          return 0;
+        }
+        g_app->on_command(LOWORD(wp));
+      }
       return 0;
     case WM_CLOSE:
       if (g_app) {
@@ -270,7 +280,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
   HWND hwnd = CreateWindowExW(
       0, wc.lpszClassName, L"Piik-RTC",
-      WS_OVERLAPPEDWINDOW,
+      WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
       x, y, w, h,
       nullptr, nullptr, hInst, nullptr);
   if (!hwnd) {

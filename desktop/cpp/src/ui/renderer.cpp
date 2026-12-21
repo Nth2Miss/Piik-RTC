@@ -83,6 +83,13 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target {
 
 Renderer::~Renderer() {
   if (d2d_drawing_ && d2d_ctx_) d2d_ctx_->EndDraw();
+  dcomp_visual_.Reset();
+  dcomp_target_.Reset();
+  dcomp_device_.Reset();
+  if (dcomp_dll_) {
+    FreeLibrary(dcomp_dll_);
+    dcomp_dll_ = nullptr;
+  }
 }
 
 bool Renderer::init(HWND hwnd, int width, int height) {
@@ -131,8 +138,38 @@ bool Renderer::init(HWND hwnd, int width, int height) {
   sd.BufferCount = 2;
   sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
   sd.Scaling = DXGI_SCALING_STRETCH;
-  hr = factory->CreateSwapChainForHwnd(d3d_device_.Get(), hwnd, &sd, nullptr, nullptr, &swap_chain_);
-  if (FAILED(hr)) return false;
+  sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+
+  // Bind the swap chain behind WS_CHILD controls via DirectComposition so native
+  // child EDIT windows composite cleanly without an owned popup window.
+  using PFN_DCompositionCreateDevice = HRESULT(WINAPI*)(IDXGIDevice*, REFIID, void**);
+  dcomp_dll_ = LoadLibraryW(L"dcomp.dll");
+  auto create_dcomp = dcomp_dll_
+      ? reinterpret_cast<PFN_DCompositionCreateDevice>(GetProcAddress(dcomp_dll_, "DCompositionCreateDevice"))
+      : nullptr;
+  if (create_dcomp &&
+      SUCCEEDED(factory->CreateSwapChainForComposition(d3d_device_.Get(), &sd, nullptr, &swap_chain_)) &&
+      SUCCEEDED(create_dcomp(dxgi_dev.Get(), __uuidof(IDCompositionDevice), reinterpret_cast<void**>(dcomp_device_.GetAddressOf()))) &&
+      SUCCEEDED(dcomp_device_->CreateTargetForHwnd(hwnd, FALSE, &dcomp_target_)) &&
+      SUCCEEDED(dcomp_device_->CreateVisual(&dcomp_visual_)) &&
+      SUCCEEDED(dcomp_visual_->SetContent(swap_chain_.Get())) &&
+      SUCCEEDED(dcomp_target_->SetRoot(dcomp_visual_.Get())) &&
+      SUCCEEDED(dcomp_device_->Commit())) {
+    dcomp_active_ = true;
+  } else {
+    dcomp_visual_.Reset();
+    dcomp_target_.Reset();
+    dcomp_device_.Reset();
+    swap_chain_.Reset();
+    if (dcomp_dll_) {
+      FreeLibrary(dcomp_dll_);
+      dcomp_dll_ = nullptr;
+    }
+    dcomp_active_ = false;
+    sd.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
+    hr = factory->CreateSwapChainForHwnd(d3d_device_.Get(), hwnd, &sd, nullptr, nullptr, &swap_chain_);
+    if (FAILED(hr)) return false;
+  }
 
   if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1),
                                reinterpret_cast<void**>(d2d_factory_.GetAddressOf())))) return false;
@@ -212,6 +249,7 @@ void Renderer::resize(int width, int height) {
   rtv_.Reset();
   swap_chain_->ResizeBuffers(0, static_cast<UINT>(width_px_), static_cast<UINT>(height_px_), DXGI_FORMAT_UNKNOWN, 0);
   create_d2d_target();
+  if (dcomp_active_ && dcomp_device_) dcomp_device_->Commit();
 }
 
 void Renderer::flush_d2d() {

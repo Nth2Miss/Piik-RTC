@@ -1,6 +1,7 @@
 #include "app_ui.hpp"
 #include <commdlg.h>
 #include <dwmapi.h>
+#include <imm.h>
 #include <shellapi.h>
 #include <algorithm>
 #include <cmath>
@@ -15,6 +16,8 @@
 namespace piik::ui {
 
 namespace {
+
+constexpr wchar_t kNativeInputHostClass[] = L"PiikRtcNativeInputHost";
 
 enum MenuCmd : UINT {
   kCmdServerSetup = 1001,
@@ -138,6 +141,41 @@ void set_dwm_dark(HWND hwnd, bool dark) {
   DwmSetWindowAttribute(hwnd, 20, &val, sizeof(val));
 }
 
+COLORREF to_colorref(const D2D1_COLOR_F& c) {
+  auto channel = [](float v) {
+    return static_cast<BYTE>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+  };
+  return RGB(channel(c.r), channel(c.g), channel(c.b));
+}
+
+UINT host_dpi(HWND hwnd) {
+  UINT dpi = hwnd ? GetDpiForWindow(hwnd) : 0;
+  return dpi ? dpi : 96;
+}
+
+int dip_to_px(float dip, float scale) {
+  return static_cast<int>(std::lround(dip * scale));
+}
+
+std::wstring normalize_crlf(const std::wstring& s) {
+  std::wstring out;
+  out.reserve(s.size() + 8);
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == L'\n' && (i == 0 || s[i - 1] != L'\r')) out.push_back(L'\r');
+    out.push_back(s[i]);
+  }
+  return out;
+}
+
+std::wstring strip_cr(const std::wstring& s) {
+  std::wstring out;
+  out.reserve(s.size());
+  for (wchar_t ch : s) {
+    if (ch != L'\r') out.push_back(ch);
+  }
+  return out;
+}
+
 }  // namespace
 
 AppUI::AppUI(HWND hwnd, AppConfig config) : hwnd_(hwnd), config_(std::move(config)) {
@@ -219,6 +257,61 @@ AppUI::~AppUI() {
 
 bool AppUI::init(int width, int height, bool skip_auto_connect) {
   if (!renderer_.init(hwnd_, width, height)) return false;
+  HINSTANCE instance = GetModuleHandleW(nullptr);
+  HWND edit_parent = hwnd_;
+  if (!renderer_.uses_dcomp()) {
+    WNDCLASSEXW host_class{};
+    host_class.cbSize = sizeof(host_class);
+    host_class.lpfnWndProc = &AppUI::native_input_host_proc;
+    host_class.hInstance = instance;
+    host_class.hCursor = LoadCursorW(nullptr, IDC_IBEAM);
+    host_class.lpszClassName = kNativeInputHostClass;
+    RegisterClassExW(&host_class);
+    native_host_ = CreateWindowExW(WS_EX_TOOLWINDOW, kNativeInputHostClass, L"", WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                   0, 0, 1, 1, hwnd_, nullptr, instance, this);
+    if (!native_host_) {
+      util::log_write("failed to create native input host");
+      return false;
+    }
+    DWORD ncrp = DWMNCRP_DISABLED;
+    DwmSetWindowAttribute(native_host_, DWMWA_NCRENDERING_POLICY, &ncrp, sizeof(ncrp));
+    DWORD corner_pref = 1;  // DWMWCP_DONOTROUND
+    DwmSetWindowAttribute(native_host_, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner_pref, sizeof(corner_pref));
+    COLORREF no_border = 0xFFFFFFFE;  // DWMWA_COLOR_NONE
+    DwmSetWindowAttribute(native_host_, 34 /*DWMWA_BORDER_COLOR*/, &no_border, sizeof(no_border));
+    ShowWindow(native_host_, SW_HIDE);
+    edit_parent = native_host_;
+  }
+  auto create_edit = [&](LONG style) {
+    return CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_LEFT | ES_NOHIDESEL | style,
+                           0, 0, 1, 1, edit_parent, nullptr, instance, nullptr);
+  };
+  native_edit_single_ = create_edit(ES_AUTOHSCROLL);
+  native_edit_password_ = create_edit(ES_AUTOHSCROLL | ES_PASSWORD);
+  native_edit_multi_ = create_edit(ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN);
+  if (!native_edit_single_ || !native_edit_password_ || !native_edit_multi_) {
+    util::log_write("failed to create native edit controls");
+    if (native_edit_single_) DestroyWindow(native_edit_single_);
+    if (native_edit_password_) DestroyWindow(native_edit_password_);
+    if (native_edit_multi_) DestroyWindow(native_edit_multi_);
+    if (native_host_) DestroyWindow(native_host_);
+    native_host_ = nullptr;
+    native_edit_single_ = nullptr;
+    native_edit_password_ = nullptr;
+    native_edit_multi_ = nullptr;
+    return false;
+  }
+  for (HWND edit : {native_edit_single_, native_edit_password_, native_edit_multi_}) {
+    SetWindowLongPtrW(edit, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+  }
+  native_edit_single_old_ = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+      native_edit_single_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&AppUI::native_edit_proc)));
+  native_edit_password_old_ = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+      native_edit_password_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&AppUI::native_edit_proc)));
+  native_edit_multi_old_ = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+      native_edit_multi_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&AppUI::native_edit_proc)));
+  update_native_input_font();
+  update_native_input_theme();
   wgc_ = new capture::WgcCapture(renderer_.d3d_device(), renderer_.d3d_context());
   mem_mb_ = util::process_memory_mb();
   cpu_pct_ = util::process_cpu_percent();
@@ -440,6 +533,33 @@ bool AppUI::save_screenshot(const std::wstring& path) {
 
 void AppUI::shutdown() {
   if (shutting_down_.exchange(true)) return;
+  auto teardown_edit = [](HWND& edit, WNDPROC& old_proc) {
+    if (!edit) return;
+    SetWindowLongPtrW(edit, GWLP_USERDATA, 0);
+    if (old_proc) {
+      SetWindowLongPtrW(edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(old_proc));
+      old_proc = nullptr;
+    }
+    DestroyWindow(edit);
+    edit = nullptr;
+  };
+  teardown_edit(native_edit_single_, native_edit_single_old_);
+  teardown_edit(native_edit_password_, native_edit_password_old_);
+  teardown_edit(native_edit_multi_, native_edit_multi_old_);
+  if (native_host_) {
+    DestroyWindow(native_host_);
+    native_host_ = nullptr;
+  }
+  if (native_font_) {
+    DeleteObject(native_font_);
+    native_font_ = nullptr;
+  }
+  native_font_dpi_ = 0;
+  native_line_height_px_ = 0;
+  if (native_bg_brush_) {
+    DeleteObject(native_bg_brush_);
+    native_bg_brush_ = nullptr;
+  }
   update_cancel_.store(true);
   native_cancel_.store(true);
   stop_share();
@@ -466,11 +586,14 @@ void AppUI::save_window_bounds() {
 
 void AppUI::resize(int width, int height) {
   renderer_.resize(width, height);
+  reposition_native_input();
   mark_dirty();
 }
 
 void AppUI::set_dpi(UINT dpi) {
   renderer_.set_dpi(dpi);
+  update_native_input_font();
+  reposition_native_input();
   mark_dirty();
 }
 
@@ -658,7 +781,6 @@ void AppUI::tick() {
 
   // Keep animations alive when springs are moving, living pawns are visible, connecting, or video playing
   if (any_anim_active_ || view_ == View::Room || rtc_connecting_ || sources_loading_ ||
-      !focused_input_.empty() ||
       (!active_remote_stream_.empty() && !paused_) ||
       (sharing_ && selected_uid_ == my_uid_ && !paused_)) {
     mark_dirty();
@@ -1219,7 +1341,6 @@ void AppUI::leave_room() {
   lobby_scroll_ = 0.0f;
   target_lobby_scroll_ = 0.0f;
   focused_input_.clear();
-  focused_select_all_ = false;
   if (!room_id.empty() && !skey.empty()) {
     std::thread([this, room_id, skey] {
       json::Value body = json::Value::object();
@@ -1811,6 +1932,547 @@ void AppUI::on_command(UINT id) {
   }
 }
 
+HWND AppUI::target_native_edit(bool multiline, bool password) const {
+  if (multiline) return native_edit_multi_;
+  return password ? native_edit_password_ : native_edit_single_;
+}
+
+HWND AppUI::active_native_edit() const {
+  if (native_active_kind_ < 0) return nullptr;
+  return target_native_edit(native_active_kind_ == 2, native_active_kind_ == 1);
+}
+
+LRESULT AppUI::on_ctlcolor_edit(HDC dc, HWND edit) {
+  if (!dc || !edit || !native_bg_brush_) return 0;
+  if (edit != native_edit_single_ && edit != native_edit_password_ && edit != native_edit_multi_) return 0;
+  SetTextColor(dc, native_fg_color_);
+  SetBkColor(dc, native_bg_color_);
+  return reinterpret_cast<LRESULT>(native_bg_brush_);
+}
+
+void AppUI::on_main_focus() {
+  if (!native_input_showing_) return;
+  HWND target = active_native_edit();
+  if (target && IsWindowVisible(target) && GetFocus() != target) {
+    SetFocus(target);
+  }
+}
+
+void AppUI::on_native_edit_change(HWND edit) {
+  if (syncing_native_edit_ || !edit || native_active_id_.empty()) return;
+  if (edit != native_edit_single_ && edit != native_edit_password_ && edit != native_edit_multi_) return;
+  HWND wanted = active_native_edit();
+  if (edit != wanted) return;
+  auto* value = focused_value();
+  if (!value) return;
+  std::wstring text = read_native_edit_text(edit);
+  if (edit == native_edit_multi_) text = strip_cr(text);
+  *value = util::to_utf8(text);
+  if (focused_input_ == "search") {
+    lobby_scroll_ = 0.0f;
+    target_lobby_scroll_ = 0.0f;
+  }
+  native_suppress_return_ = false;
+  mark_dirty();
+}
+
+std::wstring AppUI::read_native_edit_text(HWND edit) const {
+  int length = GetWindowTextLengthW(edit);
+  if (length <= 0) return {};
+  std::wstring text(static_cast<size_t>(length) + 1, L'\0');
+  int copied = GetWindowTextW(edit, text.data(), length + 1);
+  if (copied <= 0) return {};
+  text.resize(static_cast<size_t>(copied));
+  return text;
+}
+
+void AppUI::update_native_input_font() {
+  if (!native_edit_single_ || !native_edit_password_ || !native_edit_multi_) return;
+  UINT dpi = host_dpi(hwnd_);
+  if (native_font_ && native_font_dpi_ == dpi) return;
+  LOGFONTW lf{};
+  // DirectWrite font size (14.0f) is in DIPs (96 DPI base), not typographic points (72 DPI).
+  lf.lfHeight = -MulDiv(14, static_cast<int>(dpi), 96);
+  lf.lfWeight = FW_NORMAL;
+  lf.lfCharSet = DEFAULT_CHARSET;
+  lf.lfQuality = CLEARTYPE_QUALITY;
+  lf.lfFaceName[0] = L'\0';
+  wcscpy_s(lf.lfFaceName, L"Microsoft YaHei UI");
+  HFONT next = CreateFontIndirectW(&lf);
+  if (!next) return;
+  int line_h = ::MulDiv(19, static_cast<int>(dpi), 96);
+  if (HDC hdc = GetDC(hwnd_)) {
+    HGDIOBJ prev = SelectObject(hdc, next);
+    TEXTMETRICW tm{};
+    if (GetTextMetricsW(hdc, &tm) && tm.tmHeight > 0) {
+      line_h = tm.tmHeight + tm.tmExternalLeading;
+    }
+    if (prev) SelectObject(hdc, prev);
+    ReleaseDC(hwnd_, hdc);
+  }
+  int margin = std::max(1, ::MulDiv(2, static_cast<int>(dpi), 96));
+  for (HWND edit : {native_edit_single_, native_edit_password_, native_edit_multi_}) {
+    SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(next), TRUE);
+    SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(margin, margin));
+  }
+  if (native_font_) DeleteObject(native_font_);
+  native_font_ = next;
+  native_font_dpi_ = dpi;
+  native_line_height_px_ = line_h;
+}
+
+void AppUI::update_native_input_theme() {
+  if (!native_edit_single_ || !native_edit_password_ || !native_edit_multi_) return;
+  COLORREF bg = to_colorref(theme().paper);
+  COLORREF fg = to_colorref(theme().ink);
+  COLORREF ph = to_colorref(mix(theme().muted, theme().paper, 0.65f));
+  bool changed = false;
+  if (!native_bg_brush_ || bg != native_bg_color_) {
+    HBRUSH next = CreateSolidBrush(bg);
+    if (!next) return;
+    if (native_bg_brush_) DeleteObject(native_bg_brush_);
+    native_bg_brush_ = next;
+    native_bg_color_ = bg;
+    if (native_host_) InvalidateRect(native_host_, nullptr, TRUE);
+    changed = true;
+  }
+  if (fg != native_fg_color_ || ph != native_placeholder_color_) {
+    native_fg_color_ = fg;
+    native_placeholder_color_ = ph;
+    changed = true;
+  }
+  if (changed) {
+    for (HWND edit : {native_edit_single_, native_edit_password_, native_edit_multi_}) {
+      InvalidateRect(edit, nullptr, TRUE);
+    }
+  }
+}
+
+void AppUI::hide_native_input() {
+  HWND focus = GetFocus();
+  if (focus == native_edit_single_ || focus == native_edit_password_ || focus == native_edit_multi_) {
+    if (!native_host_ || GetActiveWindow() == native_host_ || GetActiveWindow() == hwnd_) {
+      SetFocus(hwnd_);
+    }
+  }
+  for (HWND edit : {native_edit_single_, native_edit_password_, native_edit_multi_}) {
+    if (edit && IsWindowVisible(edit)) ShowWindow(edit, SW_HIDE);
+  }
+  if (native_host_ && IsWindowVisible(native_host_)) {
+    ShowWindow(native_host_, SW_HIDE);
+  }
+  native_input_showing_ = false;
+  native_active_id_.clear();
+  native_active_kind_ = -1;
+  native_has_last_edit_rc_ = false;
+  native_pending_valid_ = false;
+  native_click_pending_ = false;
+  native_suppress_return_ = false;
+}
+
+void AppUI::position_native_input(const D2D1_RECT_F& rect) {
+  if (!hwnd_) return;
+  if (IsIconic(hwnd_) || !IsWindowVisible(hwnd_)) {
+    if (native_host_) ShowWindow(native_host_, SW_HIDE);
+    for (HWND edit : {native_edit_single_, native_edit_password_, native_edit_multi_}) {
+      if (edit && IsWindowVisible(edit)) ShowWindow(edit, SW_HIDE);
+    }
+    native_has_last_edit_rc_ = false;
+    return;
+  }
+  UINT dpi = host_dpi(hwnd_);
+  float scale = renderer_.dpi_scale();
+  D2D1_POINT_2F tl = D2D1::Point2F(rect.left, rect.top) * modal_transform_;
+  D2D1_POINT_2F br = D2D1::Point2F(rect.right, rect.bottom) * modal_transform_;
+  int margin_px = std::max(1, ::MulDiv(2, static_cast<int>(dpi), 96));
+  int left_px = dip_to_px(tl.x, scale) - margin_px;
+  int top_px = dip_to_px(tl.y, scale);
+  int right_px = dip_to_px(br.x, scale) + margin_px;
+  int bottom_px = dip_to_px(br.y, scale);
+
+  if (!native_pending_multiline_) {
+    int avail_h = bottom_px - top_px;
+    int pad_v = std::max(3, ::MulDiv(4, static_cast<int>(dpi), 96));
+    int max_edit_h = std::max(1, avail_h - pad_v * 2);
+    int line_h = native_line_height_px_ > 0 ? native_line_height_px_ : ::MulDiv(19, static_cast<int>(dpi), 96);
+    int edit_h = std::min(max_edit_h, line_h + std::max(2, ::MulDiv(2, static_cast<int>(dpi), 96)));
+    top_px = top_px + (avail_h - edit_h) / 2;
+    bottom_px = top_px + edit_h;
+  }
+
+  RECT parent_rc{};
+  GetClientRect(hwnd_, &parent_rc);
+  int left = std::clamp<int>(left_px, 0, parent_rc.right);
+  int top = std::clamp<int>(top_px, 0, parent_rc.bottom);
+  int right = std::clamp<int>(right_px, 0, parent_rc.right);
+  int bottom = std::clamp<int>(bottom_px, 0, parent_rc.bottom);
+  if (right <= left || bottom <= top) {
+    if (native_host_) ShowWindow(native_host_, SW_HIDE);
+    for (HWND edit : {native_edit_single_, native_edit_password_, native_edit_multi_}) {
+      if (edit && IsWindowVisible(edit)) ShowWindow(edit, SW_HIDE);
+    }
+    native_has_last_edit_rc_ = false;
+    return;
+  }
+
+  int w = right - left;
+  int h = bottom - top;
+  HWND edit = target_native_edit(native_pending_multiline_, native_pending_password_);
+  for (HWND candidate : {native_edit_single_, native_edit_password_, native_edit_multi_}) {
+    if (candidate && candidate != edit && IsWindowVisible(candidate)) ShowWindow(candidate, SW_HIDE);
+  }
+  RECT target_rc{left, top, right, bottom};
+  bool changed = !native_input_showing_ || !native_has_last_edit_rc_ ||
+                 !IsWindowVisible(edit) ||
+                 !EqualRect(&native_last_edit_rc_, &target_rc);
+
+  if (native_host_) {
+    POINT s0{left, top}, s1{right, bottom};
+    ClientToScreen(hwnd_, &s0);
+    ClientToScreen(hwnd_, &s1);
+    if (changed) {
+      SetWindowPos(native_host_, HWND_TOP, s0.x, s0.y, w, h, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+      SetWindowPos(edit, nullptr, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+  } else if (changed) {
+    SetWindowPos(edit, HWND_TOP, left, top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  }
+
+  if (changed && native_pending_multiline_) {
+    RECT fmt{margin_px, 0, std::max(margin_px + 1, w - margin_px), h};
+    SendMessageW(edit, EM_SETRECTNP, 0, reinterpret_cast<LPARAM>(&fmt));
+  }
+  native_last_edit_rc_ = target_rc;
+  native_has_last_edit_rc_ = true;
+  native_input_showing_ = true;
+}
+
+void AppUI::reposition_native_input() {
+  if (!native_input_showing_ || !native_pending_valid_) return;
+  update_native_input_font();
+  update_native_input_theme();
+  position_native_input(native_pending_text_rect_);
+}
+
+void AppUI::on_main_activated(WPARAM state, HWND active_window) {
+  if (native_host_) {
+    if (state == WA_INACTIVE) on_native_host_deactivated(active_window);
+    return;
+  }
+  if (LOWORD(state) != WA_INACTIVE && native_input_showing_) {
+    HWND target = active_native_edit();
+    if (target && IsWindowVisible(target) && GetFocus() != target) {
+      SetFocus(target);
+    }
+  }
+}
+
+void AppUI::on_native_host_deactivated(HWND next_active) {
+  if (!native_host_ || next_active == native_host_ || IsChild(native_host_, next_active)) return;
+  if (!native_input_showing_ && native_active_id_.empty()) return;
+  if (next_active == hwnd_) return;
+  focused_input_.clear();
+  hide_native_input();
+  mark_dirty();
+}
+
+void AppUI::sync_native_input() {
+  if (!native_edit_single_ || !native_edit_password_ || !native_edit_multi_) return;
+  update_native_input_font();
+  update_native_input_theme();
+  std::string* value = focused_value();
+  if (!native_pending_valid_ || focused_input_.empty() || !value) {
+    if (native_input_showing_ || !native_active_id_.empty()) hide_native_input();
+    return;
+  }
+  HWND target = target_native_edit(native_pending_multiline_, native_pending_password_);
+  int kind = native_pending_multiline_ ? 2 : (native_pending_password_ ? 1 : 0);
+  bool switched = (native_active_id_ != focused_input_ || native_active_kind_ != kind);
+  std::wstring desired = util::to_wide(*value);
+  if (native_pending_multiline_) desired = normalize_crlf(desired);
+  std::wstring actual = read_native_edit_text(target);
+  bool external_change = false;
+  if (switched) {
+    for (HWND candidate : {native_edit_single_, native_edit_password_, native_edit_multi_}) {
+      if (candidate && candidate != target && IsWindowVisible(candidate)) ShowWindow(candidate, SW_HIDE);
+    }
+    native_active_id_ = focused_input_;
+    native_active_kind_ = kind;
+    native_has_last_edit_rc_ = false;
+    external_change = true;
+    native_applied_placeholder_.clear();
+    native_applied_limit_ = 0;
+  } else if (actual != desired) {
+    external_change = true;
+  }
+  if (external_change) {
+    syncing_native_edit_ = true;
+    if (actual != desired) {
+      SetWindowTextW(target, desired.c_str());
+    }
+    syncing_native_edit_ = false;
+    if (switched) {
+      SendMessageW(target, EM_EMPTYUNDOBUFFER, 0, 0);
+    }
+  }
+  std::wstring placeholder = util::to_wide(native_pending_placeholder_);
+  if (native_applied_placeholder_ != placeholder) {
+    if (!native_pending_multiline_) {
+      SendMessageW(target, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(placeholder.c_str()));
+    }
+    native_applied_placeholder_ = placeholder;
+    if (native_pending_multiline_) InvalidateRect(target, nullptr, TRUE);
+  }
+  if (native_applied_limit_ != native_pending_max_len_) {
+    SendMessageW(target, EM_SETLIMITTEXT, static_cast<WPARAM>(native_pending_max_len_), 0);
+    native_applied_limit_ = native_pending_max_len_;
+  }
+  position_native_input(native_pending_text_rect_);
+  if ((switched || external_change) && !native_click_pending_) {
+    SendMessageW(target, EM_SETSEL, static_cast<WPARAM>(-1), static_cast<LPARAM>(-1));
+  }
+  if (native_input_showing_ && GetFocus() != target) {
+    HWND active = GetActiveWindow();
+    HWND main_foreground = GetForegroundWindow();
+    if (active == hwnd_ || (native_host_ && active == native_host_) ||
+        main_foreground == hwnd_ || (native_host_ && main_foreground == native_host_)) {
+      SetFocus(target);
+    }
+  }
+  if (native_click_pending_) {
+    RECT edit_rc{};
+    GetClientRect(target, &edit_rc);
+    float scale = renderer_.dpi_scale();
+    D2D1_POINT_2F click = D2D1::Point2F(native_click_x_, native_click_y_) * modal_transform_;
+    POINT local{dip_to_px(click.x, scale), dip_to_px(click.y, scale)};
+    MapWindowPoints(hwnd_, target, &local, 1);
+    local.x = std::clamp<LONG>(local.x, 0, std::max<LONG>(0, edit_rc.right - 1));
+    local.y = std::clamp<LONG>(local.y, 0, std::max<LONG>(0, edit_rc.bottom - 1));
+    LRESULT index = SendMessageW(target, EM_CHARFROMPOS, 0, MAKELPARAM(local.x, local.y));
+    int char_index = static_cast<int>(LOWORD(index));
+    if (char_index < 0) char_index = 0;
+    int text_len = GetWindowTextLengthW(target);
+    if (char_index > text_len) char_index = text_len;
+    SendMessageW(target, EM_SETSEL, static_cast<WPARAM>(char_index), static_cast<LPARAM>(char_index));
+    native_click_pending_ = false;
+  }
+}
+
+void AppUI::handle_escape() {
+  if (modal_ != Modal::None) {
+    if (picker_filter_dropdown_open_) {
+      picker_filter_dropdown_open_ = false;
+    } else {
+      if (modal_ == Modal::Update && update_kind_ == UpdateDialogKind::Installing) {
+        update_cancel_.store(true);
+        update_busy_ = false;
+      }
+      if (modal_ == Modal::NativeInstall && native_stage_ == NativeInstallStage::Downloading) {
+        native_cancel_.store(true);
+      }
+      modal_ = Modal::None;
+    }
+    focused_input_.clear();
+    hide_native_input();
+    mark_dirty();
+  } else if (focused_input_ == "search") {
+    focused_input_.clear();
+    hide_native_input();
+    mark_dirty();
+  } else if (invite_popover_open_) {
+    invite_popover_open_ = false;
+    mark_dirty();
+  } else if (fullscreen_) {
+    on_fullscreen_toggle();
+  } else if (config_.prefs.wide && view_ == View::Room) {
+    config_.prefs.wide = false;
+    config_.save();
+    mark_dirty();
+  }
+}
+
+void AppUI::cycle_native_input(bool reverse) {
+  (void)reverse;
+  if (view_ == View::Setup && !config_.server_locked && focused_input_.empty()) {
+    focused_input_ = "server";
+    native_click_pending_ = false;
+    mark_dirty();
+  } else if (view_ == View::Auth) {
+    focused_input_ = (focused_input_ == "auth_user") ? "auth_pass" : "auth_user";
+    native_click_pending_ = false;
+    mark_dirty();
+  } else if (view_ == View::Welcome && focused_input_.empty()) {
+    focused_input_ = "username";
+    native_click_pending_ = false;
+    mark_dirty();
+  } else if (modal_ == Modal::CreateRoom || modal_ == Modal::EditRoom) {
+    focused_input_ = (focused_input_ == "room_name") ? "room_desc" : "room_name";
+    native_click_pending_ = false;
+    mark_dirty();
+  } else if (modal_ == Modal::JoinInvite && focused_input_.empty()) {
+    focused_input_ = "invite";
+    native_click_pending_ = false;
+    mark_dirty();
+  }
+}
+
+void AppUI::submit_native_input() {
+  if (view_ == View::Setup) connect_server(server_input_);
+  else if (view_ == View::Auth) submit_auth();
+  else if (view_ == View::Welcome) confirm_name();
+  else if (modal_ == Modal::CreateRoom || modal_ == Modal::EditRoom) save_room();
+  else if (modal_ == Modal::JoinInvite) join_invite(invite_input_);
+}
+
+LRESULT CALLBACK AppUI::native_input_host_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  auto* app = reinterpret_cast<AppUI*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  if (msg == WM_NCCREATE) {
+    auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+    app = cs ? static_cast<AppUI*>(cs->lpCreateParams) : nullptr;
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
+    return DefWindowProcW(hwnd, msg, wp, lp);
+  }
+  switch (msg) {
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORSTATIC: {
+      HDC dc = reinterpret_cast<HDC>(wp);
+      if (app && app->native_bg_brush_) {
+        SetTextColor(dc, app->native_fg_color_);
+        SetBkColor(dc, app->native_bg_color_);
+        return reinterpret_cast<LRESULT>(app->native_bg_brush_);
+      }
+      break;
+    }
+    case WM_ERASEBKGND: {
+      if (app && app->native_bg_brush_) {
+        HDC dc = reinterpret_cast<HDC>(wp);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        FillRect(dc, &rc, app->native_bg_brush_);
+        return 1;
+      }
+      break;
+    }
+    case WM_COMMAND:
+      if (app && HIWORD(wp) == EN_CHANGE) {
+        HWND edit = reinterpret_cast<HWND>(lp);
+        if (edit) app->on_native_edit_change(edit);
+      }
+      return 0;
+    case WM_ACTIVATE:
+      if (app && LOWORD(wp) == WA_INACTIVE) {
+        HWND next = reinterpret_cast<HWND>(lp);
+        // Activating the owner is a click on the main window; its mouse handler
+        // decides whether to keep or move input focus. Leaving for another app
+        // or minimizing must not leave a tool popup floating on screen.
+        if (next != app->hwnd_) app->on_native_host_deactivated(next);
+      }
+      return 0;
+    case WM_NCDESTROY:
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+      break;
+    default:
+      break;
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK AppUI::native_edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  auto* app = reinterpret_cast<AppUI*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  WNDPROC old = nullptr;
+  if (app) {
+    if (hwnd == app->native_edit_single_) old = app->native_edit_single_old_;
+    else if (hwnd == app->native_edit_password_) old = app->native_edit_password_old_;
+    else if (hwnd == app->native_edit_multi_) old = app->native_edit_multi_old_;
+  }
+  if (msg == WM_NCDESTROY) {
+    LRESULT result = old ? CallWindowProcW(old, hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    return result;
+  }
+  if (!app || !old) return DefWindowProcW(hwnd, msg, wp, lp);
+  if (msg == WM_GETDLGCODE) {
+    // Keep Tab and Escape in the editor; Enter is handled explicitly below.
+    return DLGC_WANTALLKEYS | DLGC_WANTCHARS;
+  }
+  if (msg == WM_MOUSEWHEEL && hwnd != app->native_edit_multi_) {
+    float delta = static_cast<float>(static_cast<short>(HIWORD(wp))) / WHEEL_DELTA;
+    app->on_mouse_wheel(delta);
+    return 0;
+  }
+  if (msg == WM_KEYDOWN) {
+    bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    if (ctrl && !alt && !shift && (wp == 'A' || wp == 'a')) {
+      SendMessageW(hwnd, EM_SETSEL, 0, -1);
+      return 0;
+    }
+    if (ctrl && !alt && !shift && wp == VK_BACK) {
+      DWORD s = 0, e = 0;
+      SendMessageW(hwnd, EM_GETSEL, reinterpret_cast<WPARAM>(&s), reinterpret_cast<LPARAM>(&e));
+      if (s == e && s > 0) {
+        std::wstring text = app->read_native_edit_text(hwnd);
+        size_t pos = std::min<size_t>(s, text.size());
+        auto is_sep = [](wchar_t ch) {
+          return ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n' || ch == L'/' || ch == L'\\' || ch == L'.' || ch == L'-' || ch == L'_';
+        };
+        while (pos > 0 && is_sep(text[pos - 1])) --pos;
+        while (pos > 0 && !is_sep(text[pos - 1])) --pos;
+        SendMessageW(hwnd, EM_SETSEL, static_cast<WPARAM>(pos), static_cast<LPARAM>(s));
+        SendMessageW(hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L""));
+      } else if (s != e) {
+        SendMessageW(hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L""));
+      }
+      return 0;
+    }
+    if (wp == VK_ESCAPE) {
+      app->handle_escape();
+      return 0;
+    }
+    if (wp == VK_TAB) {
+      app->cycle_native_input(shift);
+      return 0;
+    }
+    if (wp == VK_RETURN) {
+      bool multiline = hwnd == app->native_edit_multi_;
+      bool composing = false;
+      HIMC imc = ImmGetContext(hwnd);
+      if (imc) {
+        composing = ImmGetCompositionStringW(imc, GCS_COMPSTR, nullptr, 0) > 0;
+        ImmReleaseContext(hwnd, imc);
+      }
+      if (!composing && ((!multiline && !shift) || (multiline && ctrl))) {
+        app->native_suppress_return_ = true;
+        app->submit_native_input();
+        return 0;
+      }
+    }
+  }
+  if (msg == WM_CHAR && (wp == 1 || wp == 0x7F)) return 0;
+  if (msg == WM_CHAR && (wp == '\r' || wp == '\n') && app->native_suppress_return_) {
+    app->native_suppress_return_ = false;
+    return 0;
+  }
+  if (msg == WM_CHAR && wp == '\t') return 0;
+  if (msg == WM_PAINT && hwnd == app->native_edit_multi_ && !wp &&
+      GetWindowTextLengthW(hwnd) == 0 && !app->native_applied_placeholder_.empty()) {
+    LRESULT res = CallWindowProcW(old, hwnd, msg, wp, lp);
+    if (HDC dc = GetDC(hwnd)) {
+      RECT fmt{};
+      SendMessageW(hwnd, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&fmt));
+      HGDIOBJ prev = app->native_font_ ? SelectObject(dc, app->native_font_) : nullptr;
+      SetBkMode(dc, TRANSPARENT);
+      SetTextColor(dc, app->native_placeholder_color_);
+      DrawTextW(dc, app->native_applied_placeholder_.c_str(), -1, &fmt, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+      if (prev) SelectObject(dc, prev);
+      ReleaseDC(hwnd, dc);
+    }
+    return res;
+  }
+  return CallWindowProcW(old, hwnd, msg, wp, lp);
+}
+
 void AppUI::add_hit(const D2D1_RECT_F& r, std::function<void()> fn) {
   hits_.push_back({r, std::move(fn), false, "", true});
 }
@@ -1911,38 +2573,32 @@ void AppUI::draw_input(const std::string& id, const D2D1_RECT_F& r, std::string&
   renderer_.fill_round(r, rad, t.paper);
   renderer_.stroke_round(r, rad, focused ? t.action : t.control_edge, 2.0f);
 
-  float tx = r.left + 14.0f;
+  float tx = r.left + 16.0f;
   if (icon != Icon::None) {
     renderer_.draw_icon(icon, r.left + 22.0f, (r.top + r.bottom) * 0.5f, 17.0f, t.muted, 1.8f);
     tx = r.left + 40.0f;
   }
 
-  std::string shown = value;
-  if (password) {
-    shown.assign(utf8_len(value), '*');
-  }
-  D2D1_RECT_F tr{tx, r.top + (multiline ? 10.0f : 0.0f), r.right - 14.0f, r.bottom - (multiline ? 10.0f : 0.0f)};
-  renderer_.set_clip(tr);
-  if (focused && focused_select_all_ && !shown.empty()) {
-    float sw = std::min(tr.right - tr.left, renderer_.measure_text_width(shown, 14.0f));
-    renderer_.fill_round(D2D1::RectF(tr.left, (tr.top + tr.bottom) * 0.5f - 10.0f, tr.left + sw + 2.0f, (tr.top + tr.bottom) * 0.5f + 10.0f), 3.0f, hex(0x3478E5, t.dark ? 0.42f : 0.22f));
-  }
-  if (shown.empty()) {
-    renderer_.draw_text(placeholder, tr, mix(t.muted, t.paper, 0.65f), 14.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, !multiline);
+  D2D1_RECT_F tr{tx, r.top + (multiline ? 10.0f : 0.0f), r.right - 16.0f, r.bottom - (multiline ? 10.0f : 0.0f)};
+  // The focused field is rendered by a borderless native EDIT control aligned inside the D2D shell.
+  if (!focused) {
+    std::string shown = password ? std::string(utf8_len(value), '*') : value;
+    renderer_.set_clip(tr);
+    if (shown.empty()) renderer_.draw_text(placeholder, tr, mix(t.muted, t.paper, 0.65f), 14.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, !multiline);
+    else renderer_.draw_text(shown, tr, t.ink, 14.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, !multiline, false);
+    renderer_.pop_clip();
   } else {
-    renderer_.draw_text(shown, tr, t.ink, 14.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, !multiline, false);
+    native_pending_valid_ = true;
+    native_pending_id_ = id;
+    native_pending_rect_ = r;
+    native_pending_text_rect_ = tr;
+    native_pending_placeholder_ = placeholder;
+    native_pending_password_ = password;
+    native_pending_multiline_ = multiline;
+    native_pending_max_len_ = max_len;
   }
-  if (focused && (static_cast<int>(anim_time_ * 2.0f) % 2 == 0)) {
-    float cw = shown.empty() ? 0.0f : renderer_.measure_text_width(shown, 14.0f);
-    float cx = std::min(tr.right - 2.0f, tr.left + cw + 1.0f);
-    float cy = multiline ? tr.top + 10.0f : (tr.top + tr.bottom) * 0.5f;
-    renderer_.draw_line(cx, cy - 9.0f, cx, cy + 9.0f, t.action, 1.8f);
-  }
-  renderer_.pop_clip();
 
-  if (focused) focused_rect_ = r;
-  inputs_.push_back({id, value, placeholder, password, multiline, max_len, r});
-  hits_.push_back({r, [this, id, value] { focused_input_ = id; focused_select_all_ = false; input_cursor_ = value.size(); mark_dirty(); }, true, id, false});
+  hits_.push_back({r, [this, id] { focused_input_ = id; mark_dirty(); }, true, id, false});
 }
 
 void AppUI::draw_chip(const D2D1_RECT_F& r, const std::string& label, bool selected, bool disabled, std::function<void()> fn) {
@@ -3136,8 +3792,8 @@ void AppUI::draw_modal_backdrop(const D2D1_RECT_F& card) {
   // Capture background click to dismiss
   hits_.clear();
   sliders_.clear();
-  inputs_.clear();
   tooltips_.clear();
+  native_pending_valid_ = false;
   float a = std::clamp(modal_anim_t_, 0.0f, 1.0f);
   renderer_.fill_rect(D2D1::RectF(0, 0, W, H), D2D1::ColorF(t.backdrop.r, t.backdrop.g, t.backdrop.b, t.backdrop.a * a));
   add_hit(D2D1::RectF(0, 0, W, H), [this] { modal_ = Modal::None; focused_input_.clear(); mark_dirty(); });
@@ -3146,7 +3802,10 @@ void AppUI::draw_modal_backdrop(const D2D1_RECT_F& card) {
     float cy = (card.top + card.bottom) * 0.5f;
     float sc = 0.965f + 0.035f * a;
     float ty = (1.0f - a) * 10.0f;
-    renderer_.push_transform(D2D1::Matrix3x2F::Scale(sc, sc, D2D1::Point2F(cx, cy)) * D2D1::Matrix3x2F::Translation(0.0f, ty));
+    modal_transform_ = D2D1::Matrix3x2F::Scale(sc, sc, D2D1::Point2F(cx, cy)) * D2D1::Matrix3x2F::Translation(0.0f, ty);
+    renderer_.push_transform(modal_transform_);
+  } else {
+    modal_transform_ = D2D1::Matrix3x2F::Identity();
   }
   renderer_.draw_panel(card, 24.0f, t, true);
   // Absorb clicks inside the dialog card
@@ -4266,7 +4925,6 @@ void AppUI::render() {
   any_anim_active_ = false;
   hits_.clear();
   sliders_.clear();
-  inputs_.clear();
   tooltips_.clear();
 
   bool glow = (view_ == View::Setup || view_ == View::Auth || view_ == View::Welcome);
@@ -4301,6 +4959,7 @@ void AppUI::render() {
   draw_notice();
   draw_active_tooltip();
   renderer_.end_frame();
+  sync_native_input();
 }
 
 std::string* AppUI::focused_value() {
@@ -4315,29 +4974,19 @@ std::string* AppUI::focused_value() {
   return nullptr;
 }
 
-size_t AppUI::focused_max_len() {
-  for (const auto& i : inputs_) if (i.id == focused_input_) return i.max_len;
-  return 160;
-}
-
-RECT AppUI::ime_caret_rect() const {
-  float s = renderer_.dpi_scale();
-  return {
-      static_cast<LONG>((focused_rect_.left + 40) * s),
-      static_cast<LONG>(focused_rect_.top * s),
-      static_cast<LONG>((focused_rect_.left + 42) * s),
-      static_cast<LONG>((focused_rect_.bottom - 8) * s),
-  };
-}
-
 void AppUI::on_mouse_move(float x, float y) {
   mouse_x_ = x;
   mouse_y_ = y;
-  bool over = false;
-  for (const auto& h : hits_) {
-    if (h.hand_cursor && pt_in_rect(x, y, h.rect)) { over = true; break; }
+  bool over_btn = false;
+  bool over_inp = false;
+  for (auto it = hits_.rbegin(); it != hits_.rend(); ++it) {
+    if (pt_in_rect(x, y, it->rect)) {
+      if (it->is_input) { over_inp = true; break; }
+      if (it->hand_cursor) { over_btn = true; break; }
+    }
   }
-  over_interactive_ = over;
+  over_interactive_ = over_btn;
+  over_input_ = over_inp;
   if (dragging_slider_active_) {
     float frac = std::clamp((x - dragging_slider_.rect.left) / std::max(1.0f, dragging_slider_.rect.right - dragging_slider_.rect.left), 0.0f, 1.0f);
     int v = dragging_slider_.min_val + static_cast<int>(std::lround(frac * (dragging_slider_.max_val - dragging_slider_.min_val)));
@@ -4367,24 +5016,11 @@ void AppUI::on_mouse_down(float x, float y) {
     if (pt_in_rect(x, y, it->rect)) {
       if (it->is_input) {
         focused_input_ = it->input_id;
-        focused_select_all_ = false;
-        for (const auto& input : inputs_) if (input.id == it->input_id) {
-          auto* value = focused_value();
-          if (value) {
-            input_cursor_ = value->size();
-            float target = std::max(0.0f, x - input.rect.left - 42.0f);
-            for (size_t pos = 0; pos <= value->size();) {
-              float width = renderer_.measure_text_width(value->substr(0, pos), 14.0f);
-              if (width >= target) { input_cursor_ = pos; break; }
-              if (pos == value->size()) break;
-              ++pos;
-              while (pos < value->size() && (static_cast<unsigned char>((*value)[pos]) & 0xC0) == 0x80) ++pos;
-            }
-          }
-          break;
-        }
+        native_click_pending_ = true;
+        native_click_x_ = x;
+        native_click_y_ = y;
       }
-      if (!it->is_input) { focused_input_.clear(); focused_select_all_ = false; }
+      if (!it->is_input) focused_input_.clear();
       auto fn = it->on_click;
       if (fn) fn();
       mark_dirty();
@@ -4392,7 +5028,6 @@ void AppUI::on_mouse_down(float x, float y) {
     }
   }
   focused_input_.clear();
-  focused_select_all_ = false;
   invite_popover_open_ = false;
   picker_filter_dropdown_open_ = false;
   mark_dirty();
@@ -4425,100 +5060,18 @@ void AppUI::on_mouse_wheel(float delta) {
 }
 
 void AppUI::on_char(wchar_t ch) {
-  auto* val = focused_value();
-  if (!val) return;
-  if (ch == L'\b') {
-    if (focused_select_all_) { val->clear(); focused_select_all_ = false; input_cursor_ = 0; }
-    else if (input_cursor_ > 0) {
-      size_t start = input_cursor_ - 1;
-      while (start > 0 && (static_cast<unsigned char>((*val)[start]) & 0xC0) == 0x80) --start;
-      val->erase(start, input_cursor_ - start);
-      input_cursor_ = start;
-    }
-    if (focused_input_ == "search") { lobby_scroll_ = 0.0f; target_lobby_scroll_ = 0.0f; }
-    mark_dirty();
-    return;
-  }
-  if (ch == L'\r' || ch == L'\n') {
-    if (view_ == View::Setup) connect_server(server_input_);
-    else if (view_ == View::Auth) submit_auth();
-    else if (view_ == View::Welcome) confirm_name();
-    else if (modal_ == Modal::CreateRoom || modal_ == Modal::EditRoom) save_room();
-    else if (modal_ == Modal::JoinInvite) join_invite(invite_input_);
-    return;
-  }
-  if (ch < 32) return;
-  if (focused_select_all_) { val->clear(); focused_select_all_ = false; input_cursor_ = 0; }
-  if (utf8_len(*val) >= focused_max_len()) return;
-  std::wstring w(1, ch);
-  std::string inserted = util::to_utf8(w);
-  val->insert(input_cursor_, inserted);
-  input_cursor_ += inserted.size();
-  if (focused_input_ == "search") lobby_scroll_ = 0.0f;
-  mark_dirty();
+  // All text editing (including IME, selection, undo and clipboard) is handled
+  // by the focused native EDIT window.
+  (void)ch;
 }
 
 void AppUI::on_key_down(WPARAM key) {
   if (key == VK_ESCAPE) {
-    if (modal_ != Modal::None) {
-      if (picker_filter_dropdown_open_) picker_filter_dropdown_open_ = false;
-      else {
-        if (modal_ == Modal::Update && update_kind_ == UpdateDialogKind::Installing) {
-          update_cancel_.store(true);
-          update_busy_ = false;
-        }
-        if (modal_ == Modal::NativeInstall && native_stage_ == NativeInstallStage::Downloading) {
-          native_cancel_.store(true);
-        }
-        modal_ = Modal::None;
-      }
-      focused_input_.clear();
-      focused_select_all_ = false;
-      mark_dirty();
-    }
-    else if (invite_popover_open_) { invite_popover_open_ = false; mark_dirty(); }
-    else if (fullscreen_) on_fullscreen_toggle();
-    else if (config_.prefs.wide && view_ == View::Room) { config_.prefs.wide = false; config_.save(); mark_dirty(); }
-    return;
-  }
-  if (key == VK_TAB) {
-    if (view_ == View::Auth) {
-      focused_input_ = (focused_input_ == "auth_user") ? "auth_pass" : "auth_user";
-      focused_select_all_ = false;
-      mark_dirty();
-    } else if (modal_ == Modal::CreateRoom || modal_ == Modal::EditRoom) {
-      focused_input_ = (focused_input_ == "room_name") ? "room_desc" : "room_name";
-      focused_select_all_ = false;
-      mark_dirty();
-    }
-    return;
-  }
-  if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
-    auto* val = focused_value();
-    if (!val) return;
-    if (key == 'V') {
-      std::string clip = util::read_from_clipboard(hwnd_);
-      for (char& c : clip) if (c == '\r' || c == '\n') c = ' ';
-      if (focused_select_all_) { val->clear(); focused_select_all_ = false; }
-      val->append(clip);
-      if (focused_input_ == "search") { lobby_scroll_ = 0.0f; target_lobby_scroll_ = 0.0f; }
-      mark_dirty();
-    } else if (key == 'C') {
-      util::copy_to_clipboard(hwnd_, *val);
-    } else if (key == 'A') {
-      focused_select_all_ = true;
-      mark_dirty();
-    }
-  }
-  auto* val = focused_value();
-  if (!val) return;
-  if (key == VK_LEFT || key == VK_RIGHT || key == VK_HOME || key == VK_END) {
-    focused_select_all_ = false;
-    if (key == VK_HOME) input_cursor_ = 0;
-    else if (key == VK_END) input_cursor_ = val->size();
-    else if (key == VK_LEFT && input_cursor_ > 0) { --input_cursor_; while (input_cursor_ > 0 && (static_cast<unsigned char>((*val)[input_cursor_]) & 0xC0) == 0x80) --input_cursor_; }
-    else if (key == VK_RIGHT && input_cursor_ < val->size()) { ++input_cursor_; while (input_cursor_ < val->size() && (static_cast<unsigned char>((*val)[input_cursor_]) & 0xC0) == 0x80) ++input_cursor_; }
-    mark_dirty();
+    handle_escape();
+  } else if (key == VK_TAB) {
+    cycle_native_input((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+  } else if (key == VK_RETURN) {
+    submit_native_input();
   }
 }
 

@@ -27,16 +27,6 @@ namespace piik::ui {
 enum class View { Setup, Auth, Welcome, Lobby, Status, Room };
 enum class Modal { None, CreateRoom, EditRoom, JoinInvite, Settings, NativeComponents, CapturePicker, Connection, Members, Help, RemoveRoom, Update, NativeInstall };
 
-struct TextInputState {
-  std::string id;
-  std::string value;
-  std::string placeholder;
-  bool password = false;
-  bool multiline = false;
-  size_t max_len = 160;
-  D2D1_RECT_F rect{};
-};
-
 struct HitTarget {
   D2D1_RECT_F rect;
   std::function<void()> on_click;
@@ -61,6 +51,7 @@ class AppUI {
   void load_demo_view(const std::string& view_name);
   bool save_screenshot(const std::wstring& path);
   bool is_over_button() const { return over_interactive_; }
+  bool is_over_input() const { return over_input_; }
   void resize(int width, int height);
   void set_dpi(UINT dpi);
   void tick();
@@ -74,12 +65,15 @@ class AppUI {
   void on_key_down(WPARAM key);
   void on_context_menu(int screen_x, int screen_y);
   void on_command(UINT id);
+  void on_native_edit_change(HWND edit);
+  LRESULT on_ctlcolor_edit(HDC dc, HWND edit);
+  void on_main_activated(WPARAM state, HWND active_window);
+  void on_main_focus();
+  void reposition_native_input();
   void on_fullscreen_toggle();
   void save_window_bounds();
   void shutdown();
 
-  bool wants_text_input() const { return !focused_input_.empty(); }
-  RECT ime_caret_rect() const;
   bool is_dirty() const { return dirty_.load(); }
   void mark_dirty() { dirty_.store(true); }
 
@@ -164,9 +158,21 @@ class AppUI {
   void draw_modal_native_install();
   void draw_progress_bar(const D2D1_RECT_F& r, float progress);
 
-  TextInputState* find_input(const std::string& id);
   std::string* focused_value();
-  size_t focused_max_len();
+  void handle_escape();
+  void cycle_native_input(bool reverse = false);
+  void submit_native_input();
+  HWND active_native_edit() const;
+  HWND target_native_edit(bool multiline, bool password) const;
+  std::wstring read_native_edit_text(HWND edit) const;
+  void hide_native_input();
+  void position_native_input(const D2D1_RECT_F& rect);
+  void on_native_host_deactivated(HWND next_active);
+  void sync_native_input();
+  void update_native_input_theme();
+  void update_native_input_font();
+  static LRESULT CALLBACK native_input_host_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+  static LRESULT CALLBACK native_edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
   HWND hwnd_ = nullptr;
   AppConfig config_;
@@ -351,14 +357,46 @@ class AppUI {
   bool mouse_down_ = false;
   std::vector<HitTarget> hits_;
   std::vector<SliderTarget> sliders_;
-  std::vector<TextInputState> inputs_;
   std::string focused_input_;
-  size_t input_cursor_ = 0;
-  bool focused_select_all_ = false;
+  HWND native_host_ = nullptr;
+  HWND native_edit_single_ = nullptr;
+  HWND native_edit_password_ = nullptr;
+  HWND native_edit_multi_ = nullptr;
+  WNDPROC native_edit_single_old_ = nullptr;
+  WNDPROC native_edit_password_old_ = nullptr;
+  WNDPROC native_edit_multi_old_ = nullptr;
+  HFONT native_font_ = nullptr;
+  UINT native_font_dpi_ = 0;
+  int native_line_height_px_ = 0;
+  HBRUSH native_bg_brush_ = nullptr;
+  COLORREF native_bg_color_ = 0;
+  COLORREF native_fg_color_ = 0;
+  COLORREF native_placeholder_color_ = 0;
+  bool syncing_native_edit_ = false;
+  bool native_input_showing_ = false;
+  bool native_pending_valid_ = false;
+  std::string native_pending_id_;
+  D2D1_RECT_F native_pending_rect_{};
+  D2D1_RECT_F native_pending_text_rect_{};
+  std::string native_pending_placeholder_;
+  bool native_pending_password_ = false;
+  bool native_pending_multiline_ = false;
+  size_t native_pending_max_len_ = 160;
+  std::string native_active_id_;
+  int native_active_kind_ = -1;
+  RECT native_last_edit_rc_{};
+  bool native_has_last_edit_rc_ = false;
+  std::wstring native_applied_placeholder_;
+  size_t native_applied_limit_ = 0;
+  bool native_suppress_return_ = false;
+  bool native_click_pending_ = false;
+  float native_click_x_ = 0.0f;
+  float native_click_y_ = 0.0f;
+  D2D1::Matrix3x2F modal_transform_ = D2D1::Matrix3x2F::Identity();
   bool dragging_slider_active_ = false;
   bool over_interactive_ = false;
+  bool over_input_ = false;
   SliderTarget dragging_slider_{};
-  D2D1_RECT_F focused_rect_{};
   bool modal_click_consumed_ = false;
 };
 

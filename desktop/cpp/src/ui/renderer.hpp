@@ -2,6 +2,7 @@
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <d2d1_1.h>
+#include <dcomp.h>
 #include <dwrite.h>
 #include <wrl/client.h>
 #include <mutex>
@@ -27,6 +28,7 @@ class Renderer {
   ID3D11Device* d3d_device() const { return d3d_device_.Get(); }
   ID3D11DeviceContext* d3d_context() const { return d3d_context_.Get(); }
   ID2D1DeviceContext* d2d() const { return d2d_ctx_.Get(); }
+  bool uses_dcomp() const { return dcomp_active_; }
 
   float dpi_scale() const { return dpi_scale_; }
   float width() const { return width_dip_; }
@@ -103,6 +105,11 @@ class Renderer {
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> d3d_context_;
   Microsoft::WRL::ComPtr<IDXGISwapChain1> swap_chain_;
   Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv_;
+  HMODULE dcomp_dll_ = nullptr;
+  Microsoft::WRL::ComPtr<IDCompositionDevice> dcomp_device_;
+  Microsoft::WRL::ComPtr<IDCompositionTarget> dcomp_target_;
+  Microsoft::WRL::ComPtr<IDCompositionVisual> dcomp_visual_;
+  bool dcomp_active_ = false;
 
   Microsoft::WRL::ComPtr<ID2D1Factory1> d2d_factory_;
   Microsoft::WRL::ComPtr<ID2D1Device> d2d_device_;
