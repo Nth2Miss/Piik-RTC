@@ -1,0 +1,262 @@
+#include "http_client.hpp"
+#include <windows.h>
+#include <winhttp.h>
+#include <vector>
+#include "core/config.hpp"
+#include "core/util.hpp"
+
+#ifndef PIIK_APP_VERSION
+#define PIIK_APP_VERSION "1.2.8"
+#endif
+
+namespace piik::net {
+
+HttpClient::HttpClient() {
+  session_ = WinHttpOpen(L"Piik-RTC-Native/" PIIK_APP_VERSION,
+                         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                         WINHTTP_NO_PROXY_NAME,
+                         WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!session_) {
+    session_ = WinHttpOpen(L"Piik-RTC-Native/" PIIK_APP_VERSION,
+                           WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                           WINHTTP_NO_PROXY_NAME,
+                           WINHTTP_NO_PROXY_BYPASS, 0);
+  }
+}
+
+HttpClient::~HttpClient() {
+  if (session_) {
+    WinHttpCloseHandle(static_cast<HINTERNET>(session_));
+    session_ = nullptr;
+  }
+}
+
+void HttpClient::set_origin(const std::string& origin) {
+  std::lock_guard<std::mutex> lock(gate_);
+  if (origin_ != origin) {
+    origin_ = origin;
+    cookie_ = AppConfig::load_cookie(origin_);
+  }
+}
+
+std::string HttpClient::origin() const {
+  std::lock_guard<std::mutex> lock(gate_);
+  return origin_;
+}
+
+void HttpClient::set_basic_auth(const std::string& user, const std::string& pass) {
+  std::lock_guard<std::mutex> lock(gate_);
+  auth_user_ = user;
+  auth_pass_ = pass;
+}
+
+void HttpClient::clear_basic_auth() {
+  std::lock_guard<std::mutex> lock(gate_);
+  auth_user_.clear();
+  auth_pass_.clear();
+}
+
+std::string HttpClient::basic_auth_header() const {
+  std::lock_guard<std::mutex> lock(gate_);
+  if (auth_user_.empty() && auth_pass_.empty()) return {};
+  std::string raw = auth_user_ + ":" + auth_pass_;
+  return "Basic " + util::base64_encode(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
+}
+
+std::string HttpClient::identity_cookie() const {
+  std::lock_guard<std::mutex> lock(gate_);
+  return cookie_;
+}
+
+static std::string extract_cookie(HINTERNET req, const std::string& name) {
+  DWORD idx = 0;
+  std::string prefix = name + "=";
+  while (true) {
+    DWORD size = 0;
+    WinHttpQueryHeaders(req, WINHTTP_QUERY_SET_COOKIE, WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &size, &idx);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || size == 0) break;
+    std::wstring buf(size / sizeof(wchar_t) + 1, L'\0');
+    if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_SET_COOKIE, WINHTTP_HEADER_NAME_BY_INDEX, buf.data(), &size, &idx)) break;
+    std::string header = util::to_utf8(buf.c_str());
+    size_t pos = header.find(prefix);
+    if (pos == 0) {
+      size_t end = header.find(';', pos);
+      return end == std::string::npos ? header.substr(prefix.size()) : header.substr(prefix.size(), end - prefix.size());
+    }
+  }
+  return {};
+}
+
+HttpResponse HttpClient::request(const std::string& method, const std::string& path, const std::string& json_body, int timeout_ms) {
+  HttpResponse resp;
+  if (!session_) {
+    resp.error = "无法初始化网络组件。";
+    return resp;
+  }
+
+  std::string origin_copy, cookie_copy, auth_header;
+  {
+    std::lock_guard<std::mutex> lock(gate_);
+    origin_copy = origin_;
+    cookie_copy = cookie_;
+    if (!auth_user_.empty() || !auth_pass_.empty()) {
+      std::string raw = auth_user_ + ":" + auth_pass_;
+      auth_header = "Basic " + util::base64_encode(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
+    }
+  }
+
+  if (origin_copy.empty()) {
+    resp.error = "尚未设置服务器地址。";
+    return resp;
+  }
+
+  bool https = false;
+  std::string host, dummy;
+  int port = 80;
+  if (!util::parse_url(origin_copy, https, host, port, dummy)) {
+    resp.error = "服务器地址格式无效。";
+    return resp;
+  }
+
+  std::wstring whost = util::to_wide(host);
+  HINTERNET conn = WinHttpConnect(static_cast<HINTERNET>(session_), whost.c_str(), static_cast<INTERNET_PORT>(port), 0);
+  if (!conn) {
+    resp.error = "无法连接服务器（错误码 " + std::to_string(GetLastError()) + "）。";
+    return resp;
+  }
+
+  std::wstring wmethod = util::to_wide(method);
+  std::wstring wpath = util::to_wide(path);
+  DWORD flags = https ? WINHTTP_FLAG_SECURE : 0;
+  HINTERNET req = WinHttpOpenRequest(conn, wmethod.c_str(), wpath.c_str(), nullptr,
+                                     WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+  if (!req) {
+    resp.error = "创建网络请求失败（错误码 " + std::to_string(GetLastError()) + "）。";
+    WinHttpCloseHandle(conn);
+    return resp;
+  }
+
+  WinHttpSetTimeouts(req, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+  // Disable automatic credentials UI / auto-logon so we handle 401 cleanly
+  DWORD disable_flags = WINHTTP_DISABLE_COOKIES;
+  WinHttpSetOption(req, WINHTTP_OPTION_DISABLE_FEATURE, &disable_flags, sizeof(disable_flags));
+
+  std::wstring headers;
+  headers += L"Accept: application/json\r\n";
+  headers += L"X-Client-Version: " + util::to_wide(PIIK_APP_VERSION) + L"\r\n";
+  headers += L"X-Desktop-Version: " + util::to_wide(PIIK_APP_VERSION) + L"\r\n";
+  if (!json_body.empty()) headers += L"Content-Type: application/json\r\n";
+  if (!cookie_copy.empty()) headers += L"Cookie: screen_identity=" + util::to_wide(cookie_copy) + L"\r\n";
+  if (!auth_header.empty()) headers += L"Authorization: " + util::to_wide(auth_header) + L"\r\n";
+
+  BOOL ok = WinHttpSendRequest(
+      req,
+      headers.c_str(), static_cast<DWORD>(headers.size()),
+      json_body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(json_body.data()),
+      static_cast<DWORD>(json_body.size()),
+      static_cast<DWORD>(json_body.size()),
+      0);
+
+  if (ok) ok = WinHttpReceiveResponse(req, nullptr);
+  if (!ok) {
+    DWORD err = GetLastError();
+    resp.error = err == ERROR_WINHTTP_TIMEOUT
+                     ? "请求超时，请检查网络或稍后重试。"
+                     : "无法连接服务器（网络错误 " + std::to_string(err) + "）。";
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(conn);
+    return resp;
+  }
+
+  DWORD status_code = 0;
+  DWORD size = sizeof(status_code);
+  WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                      WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &size, WINHTTP_NO_HEADER_INDEX);
+  resp.status = static_cast<int>(status_code);
+  if (resp.status == 401) {
+    // Check if it's HTTP Basic Auth (WWW-Authenticate header) vs app 401 ("请先输入用户名")
+    DWORD auth_size = 0;
+    WinHttpQueryHeaders(req, WINHTTP_QUERY_WWW_AUTHENTICATE, WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &auth_size, WINHTTP_NO_HEADER_INDEX);
+    if (auth_size > 0) resp.auth_required = true;
+  }
+
+  std::string new_cookie = extract_cookie(req, "screen_identity");
+  if (!new_cookie.empty()) {
+    std::lock_guard<std::mutex> lock(gate_);
+    cookie_ = new_cookie;
+    AppConfig::save_cookie(origin_, cookie_);
+  }
+
+  std::vector<char> chunk;
+  while (true) {
+    DWORD avail = 0;
+    if (!WinHttpQueryDataAvailable(req, &avail) || avail == 0) break;
+    if (avail > 1024 * 1024) avail = 1024 * 1024;
+    chunk.resize(avail);
+    DWORD read = 0;
+    if (!WinHttpReadData(req, chunk.data(), avail, &read) || read == 0) break;
+    resp.body.append(chunk.data(), read);
+    if (resp.body.size() > 8 * 1024 * 1024) break;
+  }
+
+  if (!resp.ok() && resp.error.empty()) {
+    auto j = resp.json();
+    if (j.is_object() && j.has("error") && j["error"].is_string()) {
+      resp.error = j["error"].as_string();
+    } else if (resp.auth_required) {
+      resp.error = "服务器需要身份验证。";
+    } else {
+      resp.error = "请求失败（HTTP " + std::to_string(resp.status) + "）。";
+    }
+  }
+
+  WinHttpCloseHandle(req);
+  WinHttpCloseHandle(conn);
+  return resp;
+}
+
+HttpResponse HttpClient::get_external(const std::string& url, int timeout_ms) {
+  HttpResponse resp;
+  if (!session_) {
+    resp.error = "网络未初始化。";
+    return resp;
+  }
+  bool https = true;
+  std::string host, path;
+  int port = 443;
+  if (!util::parse_url(url, https, host, port, path)) {
+    resp.error = "URL 无效。";
+    return resp;
+  }
+  HINTERNET conn = WinHttpConnect(static_cast<HINTERNET>(session_), util::to_wide(host).c_str(), static_cast<INTERNET_PORT>(port), 0);
+  if (!conn) { resp.error = "连接失败。"; return resp; }
+  HINTERNET req = WinHttpOpenRequest(conn, L"GET", util::to_wide(path).c_str(), nullptr,
+                                     WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
+  if (!req) { WinHttpCloseHandle(conn); resp.error = "请求创建失败。"; return resp; }
+  WinHttpSetTimeouts(req, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+  const wchar_t* headers = L"Accept: application/vnd.github+json, application/json\r\nUser-Agent: Piik-RTC-Native\r\n";
+  if (WinHttpSendRequest(req, headers, static_cast<DWORD>(wcslen(headers)), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+      WinHttpReceiveResponse(req, nullptr)) {
+    DWORD status_code = 0, sz = sizeof(status_code);
+    WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &sz, WINHTTP_NO_HEADER_INDEX);
+    resp.status = static_cast<int>(status_code);
+    std::vector<char> chunk;
+    while (true) {
+      DWORD avail = 0;
+      if (!WinHttpQueryDataAvailable(req, &avail) || avail == 0) break;
+      if (avail > 256 * 1024) avail = 256 * 1024;
+      chunk.resize(avail);
+      DWORD read = 0;
+      if (!WinHttpReadData(req, chunk.data(), avail, &read) || read == 0) break;
+      resp.body.append(chunk.data(), read);
+      if (resp.body.size() > 2 * 1024 * 1024) break;
+    }
+  } else {
+    resp.error = "网络请求失败（" + std::to_string(GetLastError()) + "）。";
+  }
+  WinHttpCloseHandle(req);
+  WinHttpCloseHandle(conn);
+  return resp;
+}
+
+}  // namespace piik::net

@@ -1,0 +1,242 @@
+#pragma once
+#include <windows.h>
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <queue>
+#include <string>
+#include <vector>
+#include "capture/source_list.hpp"
+#include "capture/wasapi_audio.hpp"
+#include "capture/wgc_capture.hpp"
+#include "core/config.hpp"
+#include "core/models.hpp"
+#include "net/http_client.hpp"
+#include "net/ws_client.hpp"
+#include "renderer.hpp"
+#include "rtc/volc_provider.hpp"
+
+namespace piik::ui {
+
+enum class View { Setup, Auth, Welcome, Lobby, Status, Room };
+enum class Modal { None, CreateRoom, EditRoom, JoinInvite, Settings, CapturePicker, Connection, Members, Help, RemoveRoom };
+
+struct TextInputState {
+  std::string id;
+  std::string value;
+  std::string placeholder;
+  bool password = false;
+  bool multiline = false;
+  size_t max_len = 160;
+  D2D1_RECT_F rect{};
+};
+
+struct HitTarget {
+  D2D1_RECT_F rect;
+  std::function<void()> on_click;
+  bool is_input = false;
+  std::string input_id;
+  bool hand_cursor = true;
+};
+
+struct SliderTarget {
+  D2D1_RECT_F rect;
+  int min_val = 0;
+  int max_val = 100;
+  std::function<void(int)> on_change;
+};
+
+class AppUI {
+ public:
+  AppUI(HWND hwnd, AppConfig config);
+  ~AppUI();
+
+  bool init(int width, int height);
+  void resize(int width, int height);
+  void set_dpi(UINT dpi);
+  void tick();
+  void render();
+
+  void on_mouse_move(float x, float y);
+  void on_mouse_down(float x, float y);
+  void on_mouse_up(float x, float y);
+  void on_mouse_wheel(float delta);
+  void on_char(wchar_t ch);
+  void on_key_down(WPARAM key);
+  void on_context_menu(int screen_x, int screen_y);
+  void on_command(UINT id);
+  void on_fullscreen_toggle();
+  void save_window_bounds();
+  void shutdown();
+
+  bool wants_text_input() const { return !focused_input_.empty(); }
+  RECT ime_caret_rect() const;
+  bool is_dirty() const { return dirty_.load(); }
+  void mark_dirty() { dirty_.store(true); }
+
+ private:
+  void post_ui(std::function<void()> fn);
+  void drain_ui_queue();
+  void show_notice(const std::string& msg, bool error = false);
+  const Theme& theme() const { return config_.dark_theme ? dark_theme_ : light_theme_; }
+
+  // Actions
+  void connect_server(const std::string& url);
+  void submit_auth();
+  void confirm_name();
+  void refresh_rooms();
+  void refresh_service_status();
+  void save_room();
+  void join_room(const Room& room);
+  void join_invite(const std::string& url);
+  void remove_room(const Room& room);
+  void leave_room();
+  void open_capture_picker();
+  void refresh_sources();
+  void start_share(const CaptureSelection& sel);
+  void stop_share();
+  void select_participant(uint32_t uid);
+  void send_presence();
+  void copy_invite();
+  void export_diagnostics();
+  void check_update(bool manual);
+  void renew_rtc_token();
+
+  // Drawing primitives
+  void add_hit(const D2D1_RECT_F& r, std::function<void()> fn);
+  void draw_button(const D2D1_RECT_F& r, const std::string& label, Icon icon, bool primary, bool danger, bool quiet, bool disabled, std::function<void()> fn, bool compact = false);
+  void draw_icon_btn(const D2D1_RECT_F& r, Icon icon, bool active, bool disabled, std::function<void()> fn, bool dark_overlay = false);
+  void draw_input(const std::string& id, const D2D1_RECT_F& r, std::string& value, const std::string& placeholder, Icon icon, bool password = false, bool multiline = false, size_t max_len = 160);
+  void draw_chip(const D2D1_RECT_F& r, const std::string& label, bool selected, bool disabled, std::function<void()> fn);
+  void draw_switch(const D2D1_RECT_F& r, const std::string& label, Icon icon, bool checked, std::function<void()> fn);
+  void draw_slider(const D2D1_RECT_F& r, int value, int min_v, int max_v, std::function<void(int)> on_change, bool light_on_dark = false);
+  void draw_progress(const D2D1_RECT_F& r, const UsageInfo& u);
+  void draw_name_tag(float x, float y, const std::string& name, const std::string& identity, float& out_w);
+
+  // Views
+  void draw_header();
+  void draw_setup();
+  void draw_auth();
+  void draw_welcome();
+  void draw_lobby();
+  void draw_status_page();
+  void draw_room();
+  void draw_notice();
+
+  // Modals
+  void draw_modal_backdrop(const D2D1_RECT_F& card);
+  void draw_modal_create_edit();
+  void draw_modal_join_invite();
+  void draw_modal_settings();
+  void draw_modal_capture();
+  void draw_modal_connection();
+  void draw_modal_members();
+  void draw_modal_help();
+  void draw_modal_remove();
+
+  TextInputState* find_input(const std::string& id);
+  std::string* focused_value();
+  size_t focused_max_len();
+
+  HWND hwnd_ = nullptr;
+  AppConfig config_;
+  Theme light_theme_ = Theme::light();
+  Theme dark_theme_ = Theme::dark_mode();
+  Renderer renderer_;
+  net::HttpClient http_;
+  net::WsClient ws_;
+  capture::WgcCapture* wgc_ = nullptr;
+  capture::WasapiAudioCapture audio_;
+  rtc::VolcProvider volc_;
+
+  std::mutex ui_queue_gate_;
+  std::queue<std::function<void()>> ui_queue_;
+  std::atomic<bool> dirty_{true};
+  std::atomic<bool> busy_{false};
+  std::atomic<bool> shutting_down_{false};
+
+  View view_ = View::Setup;
+  Modal modal_ = Modal::None;
+  std::string notice_msg_;
+  bool notice_error_ = false;
+  int64_t notice_until_ms_ = 0;
+  std::string inline_error_;
+
+  // Auth state
+  std::string auth_user_;
+  std::string auth_pass_;
+  bool auth_remember_ = true;
+  std::string server_input_;
+  std::string name_input_;
+
+  // Lobby & status state
+  std::string search_query_;
+  std::vector<Room> rooms_;
+  ServiceStatus status_;
+  bool providers_configured_[4] = {false, false, false, false};
+  bool any_provider_configured_ = false;
+
+  // Room state
+  Room current_room_;
+  std::string session_key_;
+  uint32_t my_uid_ = 0;
+  uint32_t selected_uid_ = 0;
+  std::vector<Participant> participants_;
+  std::string rtc_state_ = "准备就绪";
+  bool rtc_connected_ = false;
+  bool rtc_connecting_ = false;
+  bool sharing_ = false;
+  bool paused_ = false;
+  bool fullscreen_ = false;
+  WINDOWPLACEMENT saved_placement_{sizeof(WINDOWPLACEMENT)};
+  std::string share_surface_ = "window";
+  bool share_has_audio_ = false;
+  std::string active_remote_stream_;
+  std::mutex stats_gate_;
+  LocalVideoStats local_stats_;
+  RemoteVideoStats remote_stats_;
+  double mem_mb_ = 0.0;
+  double cpu_pct_ = 0.0;
+  int64_t last_stats_ms_ = 0;
+  int64_t last_status_ms_ = 0;
+  int64_t last_heartbeat_ms_ = 0;
+  int64_t last_source_refresh_ms_ = 0;
+  float anim_time_ = 0.0f;
+
+  // Modal drafts
+  std::string edit_name_;
+  std::string edit_desc_;
+  std::string edit_provider_ = "volc";
+  std::string invite_input_;
+  Room removing_room_;
+  Preferences draft_prefs_;
+  bool show_troubleshoot_ = false;
+
+  // Capture picker state
+  std::string picker_tab_ = "window";
+  std::string picker_selected_id_;
+  std::string picker_res_ = "1080";
+  int picker_fps_ = 30;
+  bool picker_audio_ = true;
+  bool picker_filter_voice_ = true;
+  DWORD picker_filter_pid_ = 0;
+  bool picker_filter_dropdown_open_ = false;
+  capture::SourceListResult sources_;
+  bool sources_loading_ = false;
+  float picker_scroll_ = 0.0f;
+  float lobby_scroll_ = 0.0f;
+
+  // Interaction state
+  float mouse_x_ = -1.0f;
+  float mouse_y_ = -1.0f;
+  std::vector<HitTarget> hits_;
+  std::vector<SliderTarget> sliders_;
+  std::vector<TextInputState> inputs_;
+  std::string focused_input_;
+  bool dragging_slider_active_ = false;
+  SliderTarget dragging_slider_{};
+  D2D1_RECT_F focused_rect_{};
+  bool modal_click_consumed_ = false;
+};
+
+}  // namespace piik::ui
