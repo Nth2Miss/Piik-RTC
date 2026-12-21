@@ -114,6 +114,5 @@ jobs:
           files: |
             release/Piik-RTC-v${{ needs.build.outputs.version }}.exe
             release/version.json
-            release/release-notes.md
           generate_release_notes: ${{ steps.release-notes.outputs.generate == 'true' }}
           fail_on_unmatched_files: true
