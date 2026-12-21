@@ -50,6 +50,8 @@ class NativeRuntime {
   static const RuntimeSpec* spec_for(const std::string& provider);
   static bool headers_compiled_for(const std::string& provider);
   static std::wstring resolve_directory(const std::string& provider);
+  static std::wstring prepare_load_directory(const std::string& provider);
+  static void cleanup_stale_caches();
   static RuntimeStatus status(const std::string& provider);
   static bool uninstall(const std::string& provider, std::string& error);
 

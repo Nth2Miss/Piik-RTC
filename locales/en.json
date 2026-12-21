@@ -65,6 +65,8 @@
   "header.addOns": "Add-ons",
   "header.addOnsTitle": "Native Add-ons",
   "header.addOnsSub": "Download, verify, reinstall, or remove official native RTC runtimes on demand",
+  "header.addOnsSubInRoom": "Currently in a room — leave the room before uninstalling add-ons.",
+  "header.addOnsInRoomTip": "Leave the room before uninstalling",
   "header.addOnsSubShort": "Manage Volcengine, Agora & ZEGO native add-ons",
   "header.addOnsManageTitle": "Native Add-ons",
   "header.themeLight": "Light",

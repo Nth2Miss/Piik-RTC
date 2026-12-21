@@ -65,6 +65,8 @@
   "header.addOns": "组件管理",
   "header.addOnsTitle": "原生共享组件",
   "header.addOnsSub": "按需下载、校验、重新安装或卸载三家官方原生运行库",
+  "header.addOnsSubInRoom": "当前在房间内，禁止卸载组件，请离开房间后再操作。",
+  "header.addOnsInRoomTip": "请先离开房间再卸载",
   "header.addOnsSubShort": "管理火山、声网和即构原生组件",
   "header.addOnsManageTitle": "组件管理",
   "header.themeLight": "浅色",

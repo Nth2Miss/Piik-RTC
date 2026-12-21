@@ -167,10 +167,23 @@ struct VolcImpl final : public bytertc::IRTCEngineEventHandler, public bytertc::
 VolcProvider::VolcProvider() = default;
 VolcProvider::~VolcProvider() { leave(); }
 
+namespace {
+std::mutex g_volc_dll_gate;
+HMODULE g_volc_mod = nullptr;
+std::wstring g_volc_loaded_dir;
+}  // namespace
+
 bool VolcProvider::ensure_dll_loaded(std::string& error) {
-  static bool loaded = false;
-  if (loaded) return true;
-  std::wstring dir = find_component_directory();
+  std::lock_guard<std::mutex> lock(g_volc_dll_gate);
+  if (find_component_directory().empty()) {
+    error = t("rtc.volc.missingDll");
+    return false;
+  }
+  if (g_volc_mod) {
+    SetDllDirectoryW(g_volc_loaded_dir.c_str());
+    return true;
+  }
+  std::wstring dir = NativeRuntime::prepare_load_directory("volc");
   if (dir.empty()) {
     error = t("rtc.volc.missingDll");
     return false;
@@ -181,7 +194,8 @@ bool VolcProvider::ensure_dll_loaded(std::string& error) {
     error = t("rtc.volc.loadFailed", {{"code", std::to_string(GetLastError())}});
     return false;
   }
-  loaded = true;
+  g_volc_mod = mod;
+  g_volc_loaded_dir = dir;
   util::log_write("Loaded VolcEngineRTC.dll from: " + util::to_utf8(dir));
   return true;
 }

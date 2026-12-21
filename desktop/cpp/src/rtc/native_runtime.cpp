@@ -1,6 +1,8 @@
 #include "rtc/native_runtime.hpp"
 #include <windows.h>
 #include <algorithm>
+#include <cstdlib>
+#include <mutex>
 #include "core/json.hpp"
 #include "core/util.hpp"
 
@@ -235,6 +237,98 @@ void cleanup_other_dirs(const std::wstring& root, const std::wstring& keep_dir) 
   FindClose(h);
 }
 
+std::wstring runtime_cache_root() {
+  return util::data_directory() + L"\\.runtime-cache";
+}
+
+bool create_dir_tree(const std::wstring& dir) {
+  if (dir.empty()) return false;
+  if (util::dir_exists(dir)) return true;
+  size_t slash = dir.find_last_of(L"\\/");
+  if (slash != std::wstring::npos && slash > 0) {
+    std::wstring parent = dir.substr(0, slash);
+    if (!parent.empty() && parent.back() != L':') {
+      create_dir_tree(parent);
+    }
+  }
+  return CreateDirectoryW(dir.c_str(), nullptr) != FALSE || GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+bool copy_directory_files(const std::wstring& src, const std::wstring& dst) {
+  if (!create_dir_tree(dst)) return false;
+  WIN32_FIND_DATAW fd{};
+  HANDLE h = FindFirstFileW((src + L"\\*").c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  bool ok = true;
+  do {
+    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+    std::wstring sfile = src + L"\\" + fd.cFileName;
+    std::wstring dfile = dst + L"\\" + fd.cFileName;
+    if (!CopyFileW(sfile.c_str(), dfile.c_str(), FALSE)) {
+      ok = false;
+      break;
+    }
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+  return ok;
+}
+
+bool is_all_digits(const wchar_t* s) {
+  if (!s || !*s) return false;
+  for (const wchar_t* p = s; *p; ++p) {
+    if (*p < L'0' || *p > L'9') return false;
+  }
+  return true;
+}
+
+bool can_delete_tree(const std::wstring& dir) {
+  if (dir.empty() || !util::dir_exists(dir)) return true;
+  WIN32_FIND_DATAW fd{};
+  HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) return true;
+  bool ok = true;
+  do {
+    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+    std::wstring child = dir + L"\\" + fd.cFileName;
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+      if (!can_delete_tree(child)) { ok = false; break; }
+    } else {
+      HANDLE fh = CreateFileW(child.c_str(), DELETE | FILE_READ_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (fh == INVALID_HANDLE_VALUE) { ok = false; break; }
+      CloseHandle(fh);
+    }
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+  return ok;
+}
+
+bool merge_staging_into_existing(const std::wstring& staging, const std::wstring& target) {
+  WIN32_FIND_DATAW fd{};
+  HANDLE h = FindFirstFileW((staging + L"\\*").c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  bool ok = true;
+  do {
+    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+    std::wstring src = staging + L"\\" + fd.cFileName;
+    std::wstring dst = target + L"\\" + fd.cFileName;
+    if (MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) continue;
+    if (util::file_exists(dst)) {
+      std::string src_hash = util::sha256_file(src);
+      std::string dst_hash = util::sha256_file(dst);
+      if (!src_hash.empty() && _stricmp(src_hash.c_str(), dst_hash.c_str()) == 0) {
+        DeleteFileW(src.c_str());
+        continue;
+      }
+    }
+    ok = false;
+    break;
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+  return ok;
+}
+
 }  // namespace
 
 std::string NativeRuntime::canonical_key(const std::string& provider) {
@@ -287,6 +381,64 @@ std::wstring NativeRuntime::resolve_directory(const std::string& provider) {
   return best;
 }
 
+std::wstring NativeRuntime::prepare_load_directory(const std::string& provider) {
+  const RuntimeSpec* spec = spec_for(provider);
+  if (!spec) return {};
+  std::wstring bundled = bundled_directory(*spec);
+  if (!bundled.empty()) return bundled;
+
+  std::wstring src = resolve_directory(provider);
+  if (src.empty()) return {};
+
+  size_t slash = src.find_last_of(L"\\/");
+  std::wstring leaf = (slash == std::wstring::npos) ? util::to_wide(spec->version) : src.substr(slash + 1);
+  if (leaf.empty()) leaf = util::to_wide(spec->version);
+
+  static std::mutex g_prepare_gate;
+  std::lock_guard<std::mutex> lock(g_prepare_gate);
+  std::wstring dst = runtime_cache_root() + L"\\" + std::to_wstring(GetCurrentProcessId()) +
+                     L"\\" + util::to_wide(spec->key) + L"\\" + leaf;
+  if (dir_has_all_dlls(dst, *spec)) return dst;
+
+  util::delete_directory_recursive(dst);
+  if (!copy_directory_files(src, dst) || !dir_has_all_dlls(dst, *spec)) {
+    util::delete_directory_recursive(dst);
+    return {};
+  }
+  return dst;
+}
+
+void NativeRuntime::cleanup_stale_caches() {
+  std::wstring root = runtime_cache_root();
+  if (!util::dir_exists(root)) return;
+  DWORD self_pid = GetCurrentProcessId();
+  WIN32_FIND_DATAW fd{};
+  HANDLE h = FindFirstFileW((root + L"\\*").c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) return;
+  do {
+    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+    std::wstring child = root + L"\\" + fd.cFileName;
+    if (!is_all_digits(fd.cFileName)) {
+      util::delete_directory_recursive(child);
+      continue;
+    }
+    DWORD pid = static_cast<DWORD>(std::wcstoul(fd.cFileName, nullptr, 10));
+    if (pid == self_pid) continue;
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    bool alive = false;
+    if (hp) {
+      DWORD code = 0;
+      if (GetExitCodeProcess(hp, &code) && code == STILL_ACTIVE) alive = true;
+      CloseHandle(hp);
+    } else if (GetLastError() == ERROR_ACCESS_DENIED) {
+      alive = true;
+    }
+    if (!alive) util::delete_directory_recursive(child);
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+}
+
 RuntimeStatus NativeRuntime::status(const std::string& provider) {
   RuntimeStatus st;
   const RuntimeSpec* spec = spec_for(provider);
@@ -332,6 +484,10 @@ bool NativeRuntime::uninstall(const std::string& provider, std::string& error) {
   }
   std::wstring root = install_root(*spec);
   if (!util::dir_exists(root)) return true;
+  if (!can_delete_tree(root)) {
+    error = t("native.runtime.uninstallBusy", {{"title", runtime_title(spec->key, spec->title)}});
+    return false;
+  }
   util::delete_directory_recursive(root);
   if (util::dir_exists(root)) {
     error = t("native.runtime.uninstallBusy", {{"title", runtime_title(spec->key, spec->title)}});
@@ -440,13 +596,18 @@ bool NativeRuntime::install(net::HttpClient& http,
   if (util::dir_exists(target)) {
     util::delete_directory_recursive(target);
     if (util::dir_exists(target)) {
+      bool merged = merge_staging_into_existing(staging, target) && dir_has_all_dlls(target, *spec);
       util::delete_directory_recursive(staging);
-      error = t("native.runtime.oldVersionInUse");
+      if (!merged) {
+        error = t("native.runtime.oldVersionInUse");
+        return false;
+      }
+    } else if (!MoveFileW(staging.c_str(), target.c_str())) {
+      util::delete_directory_recursive(staging);
+      error = t("native.runtime.installDirFailed", {{"title", runtime_title(spec->key, spec->title)}, {"code", std::to_string(GetLastError())}});
       return false;
     }
-  }
-
-  if (!MoveFileW(staging.c_str(), target.c_str())) {
+  } else if (!MoveFileW(staging.c_str(), target.c_str())) {
     util::delete_directory_recursive(staging);
     error = t("native.runtime.installDirFailed", {{"title", runtime_title(spec->key, spec->title)}, {"code", std::to_string(GetLastError())}});
     return false;

@@ -190,24 +190,38 @@ struct AgoraImpl final : public agora::rtc::IRtcEngineEventHandler, public agora
 
 }  // namespace
 
+namespace {
+std::mutex g_agora_dll_gate;
+HMODULE g_agora_mod = nullptr;
+std::wstring g_agora_loaded_dir;
+}  // namespace
+
 AgoraProvider::AgoraProvider() = default;
 AgoraProvider::~AgoraProvider() { leave(); }
 
 bool AgoraProvider::ensure_dll_loaded(std::string& error) {
-  static bool loaded = false;
-  std::wstring dir = NativeRuntime::resolve_directory("agora");
+  std::lock_guard<std::mutex> lock(g_agora_dll_gate);
+  if (NativeRuntime::resolve_directory("agora").empty()) {
+    error = t("rtc.agora.missingDll");
+    return false;
+  }
+  if (g_agora_mod) {
+    SetDllDirectoryW(g_agora_loaded_dir.c_str());
+    return true;
+  }
+  std::wstring dir = NativeRuntime::prepare_load_directory("agora");
   if (dir.empty()) {
     error = t("rtc.agora.missingDll");
     return false;
   }
   SetDllDirectoryW(dir.c_str());
-  if (loaded) return true;
   HMODULE mod = LoadLibraryExW((dir + L"\\agora_rtc_sdk.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
   if (!mod) {
     error = t("rtc.agora.loadFailed", {{"code", std::to_string(GetLastError())}});
     return false;
   }
-  loaded = true;
+  g_agora_mod = mod;
+  g_agora_loaded_dir = dir;
   util::log_write("Loaded agora_rtc_sdk.dll from: " + util::to_utf8(dir));
   return true;
 }

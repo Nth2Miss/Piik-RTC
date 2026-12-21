@@ -9,6 +9,7 @@
 #include <vector>
 #include "core/config.hpp"
 #include "core/util.hpp"
+#include "rtc/native_runtime.hpp"
 #include "ui/app_ui.hpp"
 
 namespace {
@@ -254,6 +255,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     }
   }
   schedule_delete_old_exe(args.delete_old);
+  if (args.screenshot.empty() && args.demo_view.empty()) {
+    std::thread([] { piik::rtc::NativeRuntime::cleanup_stale_caches(); }).detach();
+  }
 
   piik::AppConfig config;
   config.load(args.server);

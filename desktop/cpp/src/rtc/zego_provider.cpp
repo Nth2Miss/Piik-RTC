@@ -3,6 +3,7 @@
 #include <mmsystem.h>
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -300,21 +301,35 @@ struct ZegoHolder {
 ZegoProvider::ZegoProvider() = default;
 ZegoProvider::~ZegoProvider() { leave(); }
 
+namespace {
+std::mutex g_zego_dll_gate;
+HMODULE g_zego_mod = nullptr;
+std::wstring g_zego_loaded_dir;
+}  // namespace
+
 bool ZegoProvider::ensure_dll_loaded(std::string& error) {
-  static bool loaded = false;
-  std::wstring dir = NativeRuntime::resolve_directory("zego");
+  std::lock_guard<std::mutex> lock(g_zego_dll_gate);
+  if (NativeRuntime::resolve_directory("zego").empty()) {
+    error = t("rtc.zego.missingDll");
+    return false;
+  }
+  if (g_zego_mod) {
+    SetDllDirectoryW(g_zego_loaded_dir.c_str());
+    return true;
+  }
+  std::wstring dir = NativeRuntime::prepare_load_directory("zego");
   if (dir.empty()) {
     error = t("rtc.zego.missingDll");
     return false;
   }
   SetDllDirectoryW(dir.c_str());
-  if (loaded) return true;
   HMODULE mod = LoadLibraryExW((dir + L"\\ZegoExpressEngine.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
   if (!mod) {
     error = t("rtc.zego.loadFailed", {{"code", std::to_string(GetLastError())}});
     return false;
   }
-  loaded = true;
+  g_zego_mod = mod;
+  g_zego_loaded_dir = dir;
   util::log_write("Loaded ZegoExpressEngine.dll from: " + util::to_utf8(dir));
   return true;
 }
@@ -412,7 +427,16 @@ void ZegoProvider::leave() {
       impl->engine->stopPublishingStream();
       impl->engine->setCustomVideoRenderHandler(nullptr);
       impl->engine->logoutRoom(impl->room_id);
-      ZegoExpressSDK::destroyEngine(impl->engine, nullptr);
+      std::mutex dm;
+      std::condition_variable dcv;
+      bool done = false;
+      ZegoExpressSDK::destroyEngine(impl->engine, [&] {
+        std::lock_guard<std::mutex> dlk(dm);
+        done = true;
+        dcv.notify_all();
+      });
+      std::unique_lock<std::mutex> dlk(dm);
+      dcv.wait_for(dlk, std::chrono::milliseconds(1500), [&] { return done; });
       impl->engine = nullptr;
     }
   }

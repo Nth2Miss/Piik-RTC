@@ -1199,6 +1199,7 @@ void AppUI::join_room(const Room& room) {
   mark_dirty();
 
   std::thread([this, room] {
+    rtc::NativeRuntime::prepare_load_directory(room.provider);
     json::Value body = json::Value::object();
     auto resp = http_.post("/api/rooms/" + room.id + "/token", body);
     if (shutting_down_.load()) return;
@@ -4233,7 +4234,8 @@ void AppUI::draw_modal_native_components() {
   float px = card.left + 26, pr = card.right - 26;
   renderer_.draw_text(piik::t("header.addOnsManageTitle"), D2D1::RectF(px, card.top + 22, pr - 44, card.top + 54), t.ink, 20.0f, DWRITE_FONT_WEIGHT_BOLD);
   draw_icon_btn(D2D1::RectF(pr - 36, card.top + 22, pr, card.top + 58), Icon::Close, false, false, [this] { modal_ = Modal::None; mark_dirty(); });
-  renderer_.draw_text(piik::t("header.addOnsSub"), D2D1::RectF(px, card.top + 70, pr, card.top + 92), t.muted, 12.0f);
+  bool in_room = (view_ == View::Room);
+  renderer_.draw_text(piik::t(in_room ? "header.addOnsSubInRoom" : "header.addOnsSub"), D2D1::RectF(px, card.top + 70, pr, card.top + 92), in_room ? t.muted : t.muted, 12.0f);
   const char* keys[3] = {"volc", "agora", "zego"};
   float gap = 12.0f, nw = (pr - px - gap * 2) / 3.0f;
   for (int i = 0; i < 3; ++i) {
@@ -4245,12 +4247,14 @@ void AppUI::draw_modal_native_components() {
     renderer_.draw_text("v" + (st.installed_version.empty() ? st.version : st.installed_version) + " · " + st.size_hint, D2D1::RectF(cr.left + 12, cr.top + 34, cr.right - 12, cr.top + 52), t.muted, 11.0f);
     draw_button(D2D1::RectF(cr.left + 12, cr.top + 64, st.available && !st.bundled ? cr.left + 112 : cr.right - 12, cr.top + 90), st.available ? piik::t("common.reinstall") : piik::t("common.install"), st.available ? Icon::Refresh : Icon::Download, !st.available, false, false, false, [this, key = std::string(keys[i])] { open_native_install(key, false, false, true); }, true, true);
     if (st.available && !st.bundled) {
-      draw_button(D2D1::RectF(cr.right - 112, cr.top + 64, cr.right - 12, cr.top + 90), piik::t("common.uninstall"), Icon::Close, false, true, false, false, [this, key = std::string(keys[i])] {
+      D2D1_RECT_F uninst_r{cr.right - 112, cr.top + 64, cr.right - 12, cr.top + 90};
+      draw_button(uninst_r, piik::t("common.uninstall"), Icon::Close, false, true, false, in_room, [this, key = std::string(keys[i])] {
         std::string error;
         if (rtc::NativeRuntime::uninstall(key, error)) show_notice(piik::t("native.uninstalledNamed", {{"title", rtc::NativeRuntime::status(key).title}}));
         else show_notice(error.empty() ? piik::t("native.uninstallFailed") : error, true);
         mark_dirty();
       }, true, true);
+      if (in_room) add_tooltip(uninst_r, piik::t("header.addOnsInRoomTip"));
     }
   }
   draw_button(D2D1::RectF(pr - 104, card.bottom - 46, pr, card.bottom - 14), piik::t("common.close"), Icon::Close, false, false, false, false, [this] { modal_ = Modal::None; mark_dirty(); }, true);

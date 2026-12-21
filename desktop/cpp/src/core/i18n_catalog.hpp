@@ -12,7 +12,7 @@ struct CatalogEntry {
   std::string_view en;
 };
 
-inline constexpr std::array<CatalogEntry, 736> kCatalog = {{
+inline constexpr std::array<CatalogEntry, 738> kCatalog = {{
     {"auth.clearedCredentials", "已清除本机保存的登录信息。", "Cleared saved credentials."},
     {"auth.enterPassword", "请输入密码。", "Please enter your password."},
     {"auth.invalidCredentials", "用户名或密码不正确，请重新输入。", "Incorrect username or password. Please try again."},
@@ -234,8 +234,10 @@ inline constexpr std::array<CatalogEntry, 736> kCatalog = {{
     {"conn.waitingRemoteStats", "正在等待远端统计…", "Waiting for remote stats…"},
     {"conn.workingSet", "内存工作集", "Working Set"},
     {"header.addOns", "组件管理", "Add-ons"},
+    {"header.addOnsInRoomTip", "请先离开房间再卸载", "Leave the room before uninstalling"},
     {"header.addOnsManageTitle", "组件管理", "Native Add-ons"},
     {"header.addOnsSub", "按需下载、校验、重新安装或卸载三家官方原生运行库", "Download, verify, reinstall, or remove official native RTC runtimes on demand"},
+    {"header.addOnsSubInRoom", "当前在房间内，禁止卸载组件，请离开房间后再操作。", "Currently in a room — leave the room before uninstalling add-ons."},
     {"header.addOnsSubShort", "管理火山、声网和即构原生组件", "Manage Volcengine, Agora & ZEGO native add-ons"},
     {"header.addOnsTitle", "原生共享组件", "Native Add-ons"},
     {"header.backToLobby", "返回房间大厅", "Back to Lobby"},
