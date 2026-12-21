@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include "core/json.hpp"
@@ -41,7 +42,22 @@ class HttpClient {
   HttpResponse get_external(const std::string& url, int timeout_ms = 15000);
 
   // Speed probe for mirror ranking (requests first 256 KB via Range header)
-  bool probe_download(const std::string& url, int64_t& content_length, double& speed_bps, int timeout_ms = 6000);
+  bool probe_download(const std::string& url,
+                      int64_t& content_length,
+                      double& speed_bps,
+                      int timeout_ms = 6000,
+                      const std::atomic<bool>* cancel_flag = nullptr);
+
+  static bool probe_url(const std::shared_ptr<void>& session,
+                        const std::string& url,
+                        int64_t& content_length,
+                        double& speed_bps,
+                        int timeout_ms = 6000,
+                        const std::atomic<bool>* cancel_flag = nullptr);
+  static HttpResponse get_url(const std::shared_ptr<void>& session,
+                              const std::string& url,
+                              int timeout_ms = 15000);
+  std::shared_ptr<void> session_handle() const { return session_; }
 
   // Streaming file download with redirect handling, progress updates, and cancellation
   bool download_file(const std::string& url,
@@ -52,7 +68,7 @@ class HttpClient {
                      std::string& error);
 
  private:
-  void* session_ = nullptr;
+  std::shared_ptr<void> session_;
   mutable std::mutex gate_;
   std::string origin_;
   std::string cookie_;

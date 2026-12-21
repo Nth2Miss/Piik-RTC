@@ -2,7 +2,11 @@
 #include <windows.h>
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <memory>
+#include <mutex>
 #include <thread>
 #include "core/json.hpp"
 #include "core/util.hpp"
@@ -168,6 +172,73 @@ bool parse_api_json(const std::string& text, ReleaseInfo& out, bool require_trus
   return true;
 }
 
+bool race_manifest_proxies(const net::HttpClient& http,
+                           const std::string& manifest_url,
+                           bool require_trusted,
+                           ReleaseInfo& out,
+                           std::string& last_err,
+                           const std::atomic<bool>& cancel_flag,
+                           const std::string& expected_version = {}) {
+  auto session = http.session_handle();
+  if (!session) return false;
+  struct State {
+    std::mutex gate;
+    std::condition_variable cv;
+    size_t total = 0;
+    size_t finished = 0;
+    bool has_result = false;
+    ReleaseInfo best;
+    std::string err;
+  };
+  auto state = std::make_shared<State>();
+  state->total = std::size(kProxyBases);
+  for (const char* proxy : kProxyBases) {
+    std::string url = std::string(proxy) + manifest_url;
+    std::thread([state, session, url, require_trusted, expected_version] {
+      auto resp = net::HttpClient::get_url(session, url, 4500);
+      ReleaseInfo candidate;
+      bool ok = resp.ok() && parse_manifest_json(resp.body, candidate, require_trusted);
+      if (ok && !expected_version.empty() && util::compare_semver(candidate.version, expected_version) != 0) {
+        ok = false;
+      }
+      std::lock_guard<std::mutex> lock(state->gate);
+      ++state->finished;
+      if (ok) {
+        if (!state->has_result || util::compare_semver(candidate.version, state->best.version) > 0) {
+          state->best = std::move(candidate);
+          state->has_result = true;
+        }
+      } else if (!resp.error.empty() && state->err.empty()) {
+        state->err = resp.error;
+      }
+      state->cv.notify_all();
+    }).detach();
+  }
+
+  auto start = std::chrono::steady_clock::now();
+  auto first_hit_deadline = std::chrono::steady_clock::time_point::max();
+  std::unique_lock<std::mutex> lock(state->gate);
+  while (state->finished < state->total) {
+    if (cancel_flag.load()) return false;
+    auto now = std::chrono::steady_clock::now();
+    if (state->has_result && first_hit_deadline == std::chrono::steady_clock::time_point::max()) {
+      first_hit_deadline = now + std::chrono::milliseconds(350);
+    }
+    auto hard_deadline = start + std::chrono::milliseconds(5000);
+    auto deadline = std::min(hard_deadline, first_hit_deadline);
+    if (now >= deadline) break;
+    auto step = std::min(deadline, now + std::chrono::milliseconds(100));
+    state->cv.wait_until(lock, step);
+  }
+  if (cancel_flag.load()) return false;
+  if (state->has_result) {
+    out = std::move(state->best);
+    return true;
+  }
+  if (!state->err.empty()) last_err = state->err;
+  return false;
+}
+
 bool find_verified_release(net::HttpClient& http,
                            const ReleaseInfo& announced,
                            ReleaseInfo& out,
@@ -175,18 +246,18 @@ bool find_verified_release(net::HttpClient& http,
   std::string tag = announced.tag.empty() ? ("v" + announced.version) : announced.tag;
   std::string api = std::string("https://api.github.com/repos/") + kOwner + "/" + kRepo + "/releases/tags/" + tag;
   std::string manifest = std::string("https://github.com/") + kOwner + "/" + kRepo + "/releases/download/" + tag + "/version.json";
+  std::string ignored_err;
+  if (race_manifest_proxies(http, manifest, true, out, ignored_err, cancel_flag, announced.version)) {
+    return true;
+  }
   struct Route {
     std::string url;
     bool is_api;
     int timeout_ms;
   } routes[] = {
-      {std::string("https://gh-proxy.org/") + api, true, 7000},
-      {std::string("https://gh-proxy.org/") + manifest, false, 7000},
-      {std::string("https://v4.gh-proxy.org/") + manifest, false, 7000},
-      {std::string("https://v6.gh-proxy.org/") + manifest, false, 7000},
-      {std::string("https://cdn.gh-proxy.org/") + manifest, false, 7000},
-      {api, true, 7000},
-      {manifest, false, 7000},
+      {std::string("https://gh-proxy.org/") + api, true, 5000},
+      {manifest, false, 6000},
+      {api, true, 6000},
   };
   for (const auto& r : routes) {
     if (cancel_flag.load()) return false;
@@ -324,48 +395,48 @@ UpdateCheckResult Updater::check(net::HttpClient& http, bool manual, const std::
     return res;
   }
 
-  struct Probe {
-    std::string url;
-    int timeout_ms;
-    enum Kind { Api, Manifest, Atom } kind;
-  };
-  static const Probe kRoutes[] = {
-      {std::string("https://gh-proxy.org/") + kApiUrl, 4500, Probe::Api},
-      {std::string("https://gh-proxy.org/") + kVersionUrl, 6000, Probe::Manifest},
-      {std::string("https://v4.gh-proxy.org/") + kVersionUrl, 6000, Probe::Manifest},
-      {std::string("https://v6.gh-proxy.org/") + kVersionUrl, 6000, Probe::Manifest},
-      {std::string("https://cdn.gh-proxy.org/") + kVersionUrl, 6000, Probe::Manifest},
-      {kApiUrl, 5000, Probe::Api},
-      {kVersionUrl, 6000, Probe::Manifest},
-      {kReleasesAtomUrl, 7000, Probe::Atom},
-  };
-
   ReleaseInfo announced;
   std::string last_err;
-  for (const auto& r : kRoutes) {
-    if (cancel_flag.load()) { res.state = "error"; res.error = "已取消检查更新。"; return res; }
-    auto resp = http.get_external(r.url, r.timeout_ms);
-    if (!resp.ok()) {
-      if (!resp.error.empty()) last_err = resp.error;
-      continue;
-    }
-    bool ok = false;
-    if (r.kind == Probe::Atom) {
-      std::string ver = extract_atom_tag(resp.body);
-      if (!ver.empty()) {
-        announced.version = ver;
-        announced.tag = "v" + ver;
-        announced.html_url = std::string("https://github.com/") + kOwner + "/" + kRepo + "/releases/tag/" + announced.tag;
-        add_fallback_assets(announced);
-        ok = true;
+  bool found_proxy_manifest = race_manifest_proxies(http, kVersionUrl, false, announced, last_err, cancel_flag);
+  if (cancel_flag.load()) { res.state = "error"; res.error = "已取消检查更新。"; return res; }
+
+  if (!found_proxy_manifest) {
+    struct Probe {
+      std::string url;
+      int timeout_ms;
+      enum Kind { Api, Manifest, Atom } kind;
+    };
+    static const Probe kFallbackRoutes[] = {
+        {std::string("https://gh-proxy.org/") + kApiUrl, 4500, Probe::Api},
+        {kVersionUrl, 6000, Probe::Manifest},
+        {kApiUrl, 5000, Probe::Api},
+        {kReleasesAtomUrl, 7000, Probe::Atom},
+    };
+    for (const auto& r : kFallbackRoutes) {
+      if (cancel_flag.load()) { res.state = "error"; res.error = "已取消检查更新。"; return res; }
+      auto resp = http.get_external(r.url, r.timeout_ms);
+      if (!resp.ok()) {
+        if (!resp.error.empty()) last_err = resp.error;
+        continue;
       }
-    } else if (r.kind == Probe::Api) {
-      ok = parse_api_json(resp.body, announced, false);
-    } else {
-      ok = parse_manifest_json(resp.body, announced, false);
+      bool ok = false;
+      if (r.kind == Probe::Atom) {
+        std::string ver = extract_atom_tag(resp.body);
+        if (!ver.empty()) {
+          announced.version = ver;
+          announced.tag = "v" + ver;
+          announced.html_url = std::string("https://github.com/") + kOwner + "/" + kRepo + "/releases/tag/" + announced.tag;
+          add_fallback_assets(announced);
+          ok = true;
+        }
+      } else if (r.kind == Probe::Api) {
+        ok = parse_api_json(resp.body, announced, false);
+      } else {
+        ok = parse_manifest_json(resp.body, announced, false);
+      }
+      if (ok && !announced.version.empty()) break;
+      last_err = "发布元数据解析失败";
     }
-    if (ok && !announced.version.empty()) break;
-    last_err = "发布元数据解析失败";
   }
 
   if (announced.version.empty()) {
@@ -431,24 +502,59 @@ bool Updater::install(net::HttpClient& http,
     double speed = 0.0;
   };
   auto probe_batch = [&](const std::vector<std::string>& urls) {
-    std::vector<RankedRoute> results(urls.size());
-    std::vector<std::thread> workers;
-    workers.reserve(urls.size());
-    for (size_t i = 0; i < urls.size(); ++i) {
-      workers.emplace_back([&, i] {
-        if (cancel_flag.load()) return;
+    std::vector<RankedRoute> ok;
+    auto session = http.session_handle();
+    if (!session || urls.empty()) return ok;
+    struct State {
+      std::mutex gate;
+      std::condition_variable cv;
+      std::atomic<bool> local_cancel{false};
+      size_t total = 0;
+      size_t finished = 0;
+      std::vector<RankedRoute> ok;
+    };
+    auto state = std::make_shared<State>();
+    state->total = urls.size();
+    for (const auto& url : urls) {
+      std::thread([state, session, url] {
         int64_t len = -1;
         double spd = 0.0;
-        if (http.probe_download(urls[i], len, spd, 4500)) {
-          results[i] = {urls[i], spd};
+        if (!state->local_cancel.load() &&
+            net::HttpClient::probe_url(session, url, len, spd, 4500, &state->local_cancel) &&
+            spd > 0.0) {
+          std::lock_guard<std::mutex> lock(state->gate);
+          state->ok.push_back({url, spd});
         }
-      });
+        {
+          std::lock_guard<std::mutex> lock(state->gate);
+          ++state->finished;
+        }
+        state->cv.notify_all();
+      }).detach();
     }
-    for (auto& w : workers) w.join();
-    std::vector<RankedRoute> ok;
-    for (auto& r : results) {
-      if (!r.url.empty() && r.speed > 0.0) ok.push_back(std::move(r));
+
+    auto start = std::chrono::steady_clock::now();
+    auto grace_deadline = std::chrono::steady_clock::time_point::max();
+    std::unique_lock<std::mutex> lock(state->gate);
+    while (state->finished < state->total) {
+      if (cancel_flag.load()) {
+        state->local_cancel.store(true);
+        return std::vector<RankedRoute>{};
+      }
+      auto now = std::chrono::steady_clock::now();
+      if (!state->ok.empty() && grace_deadline == std::chrono::steady_clock::time_point::max()) {
+        // Once at least one healthy mirror answers, wait up to 1.5s more for peers
+        // instead of blocking on a dead/hanging host.
+        grace_deadline = now + std::chrono::milliseconds(1500);
+      }
+      auto hard_deadline = start + std::chrono::milliseconds(5000);
+      auto deadline = std::min(hard_deadline, grace_deadline);
+      if (now >= deadline) break;
+      auto step = std::min(deadline, now + std::chrono::milliseconds(100));
+      state->cv.wait_until(lock, step);
     }
+    state->local_cancel.store(true);
+    ok = state->ok;
     std::sort(ok.begin(), ok.end(), [](const RankedRoute& a, const RankedRoute& b) {
       return a.speed > b.speed;
     });

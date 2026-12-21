@@ -14,23 +14,25 @@
 namespace piik::net {
 
 HttpClient::HttpClient() {
-  session_ = WinHttpOpen(L"Piik-RTC-Native/" PIIK_APP_VERSION,
-                         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                         WINHTTP_NO_PROXY_NAME,
-                         WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!session_) {
-    session_ = WinHttpOpen(L"Piik-RTC-Native/" PIIK_APP_VERSION,
-                           WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                           WINHTTP_NO_PROXY_NAME,
-                           WINHTTP_NO_PROXY_BYPASS, 0);
+  HINTERNET h = WinHttpOpen(L"Piik-RTC-Native/" PIIK_APP_VERSION,
+                            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                            WINHTTP_NO_PROXY_NAME,
+                            WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!h) {
+    h = WinHttpOpen(L"Piik-RTC-Native/" PIIK_APP_VERSION,
+                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                    WINHTTP_NO_PROXY_NAME,
+                    WINHTTP_NO_PROXY_BYPASS, 0);
+  }
+  if (h) {
+    session_ = std::shared_ptr<void>(h, [](void* ptr) {
+      if (ptr) WinHttpCloseHandle(static_cast<HINTERNET>(ptr));
+    });
   }
 }
 
 HttpClient::~HttpClient() {
-  if (session_) {
-    WinHttpCloseHandle(static_cast<HINTERNET>(session_));
-    session_ = nullptr;
-  }
+  session_.reset();
 }
 
 void HttpClient::set_origin(const std::string& origin) {
@@ -121,7 +123,7 @@ HttpResponse HttpClient::request(const std::string& method, const std::string& p
   }
 
   std::wstring whost = util::to_wide(host);
-  HINTERNET conn = WinHttpConnect(static_cast<HINTERNET>(session_), whost.c_str(), static_cast<INTERNET_PORT>(port), 0);
+  HINTERNET conn = WinHttpConnect(static_cast<HINTERNET>(session_.get()), whost.c_str(), static_cast<INTERNET_PORT>(port), 0);
   if (!conn) {
     resp.error = "无法连接服务器（错误码 " + std::to_string(GetLastError()) + "）。";
     return resp;
@@ -218,8 +220,12 @@ HttpResponse HttpClient::request(const std::string& method, const std::string& p
 }
 
 HttpResponse HttpClient::get_external(const std::string& url, int timeout_ms) {
+  return get_url(session_, url, timeout_ms);
+}
+
+HttpResponse HttpClient::get_url(const std::shared_ptr<void>& session, const std::string& url, int timeout_ms) {
   HttpResponse resp;
-  if (!session_) {
+  if (!session) {
     resp.error = "网络未初始化。";
     return resp;
   }
@@ -230,7 +236,7 @@ HttpResponse HttpClient::get_external(const std::string& url, int timeout_ms) {
     resp.error = "URL 无效。";
     return resp;
   }
-  HINTERNET conn = WinHttpConnect(static_cast<HINTERNET>(session_), util::to_wide(host).c_str(), static_cast<INTERNET_PORT>(port), 0);
+  HINTERNET conn = WinHttpConnect(static_cast<HINTERNET>(session.get()), util::to_wide(host).c_str(), static_cast<INTERNET_PORT>(port), 0);
   if (!conn) { resp.error = "连接失败。"; return resp; }
   HINTERNET req = WinHttpOpenRequest(conn, L"GET", util::to_wide(path).c_str(), nullptr,
                                      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
@@ -278,16 +284,29 @@ HttpResponse HttpClient::get_external(const std::string& url, int timeout_ms) {
   return resp;
 }
 
-bool HttpClient::probe_download(const std::string& url, int64_t& content_length, double& speed_bps, int timeout_ms) {
+bool HttpClient::probe_download(const std::string& url,
+                                int64_t& content_length,
+                                double& speed_bps,
+                                int timeout_ms,
+                                const std::atomic<bool>* cancel_flag) {
+  return probe_url(session_, url, content_length, speed_bps, timeout_ms, cancel_flag);
+}
+
+bool HttpClient::probe_url(const std::shared_ptr<void>& session,
+                           const std::string& url,
+                           int64_t& content_length,
+                           double& speed_bps,
+                           int timeout_ms,
+                           const std::atomic<bool>* cancel_flag) {
   content_length = -1;
   speed_bps = 0.0;
-  if (!session_) return false;
+  if (!session || (cancel_flag && cancel_flag->load())) return false;
   bool https = true;
   std::string host, path;
   int port = 443;
   if (!util::parse_url(url, https, host, port, path)) return false;
 
-  HINTERNET conn = WinHttpConnect(static_cast<HINTERNET>(session_), util::to_wide(host).c_str(), static_cast<INTERNET_PORT>(port), 0);
+  HINTERNET conn = WinHttpConnect(static_cast<HINTERNET>(session.get()), util::to_wide(host).c_str(), static_cast<INTERNET_PORT>(port), 0);
   if (!conn) return false;
   HINTERNET req = WinHttpOpenRequest(conn, L"GET", util::to_wide(path).c_str(), nullptr,
                                      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
@@ -299,11 +318,19 @@ bool HttpClient::probe_download(const std::string& url, int64_t& content_length,
   const wchar_t* headers = L"Range: bytes=0-262143\r\nUser-Agent: Piik-RTC-Native\r\n";
 
   bool ok = false;
+  auto t0 = std::chrono::steady_clock::now();
   if (WinHttpSendRequest(req, headers, static_cast<DWORD>(wcslen(headers)), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
       WinHttpReceiveResponse(req, nullptr)) {
     DWORD status = 0, sz = sizeof(status);
     WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
-    if (status >= 200 && status < 300) {
+    bool is_html = false;
+    wchar_t ct_buf[128]{};
+    DWORD ct_sz = sizeof(ct_buf);
+    if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX, ct_buf, &ct_sz, WINHTTP_NO_HEADER_INDEX)) {
+      std::string ct = util::to_lower(util::to_utf8(ct_buf));
+      if (ct.find("text/html") != std::string::npos) is_html = true;
+    }
+    if (status >= 200 && status < 300 && !is_html) {
       wchar_t cr_buf[128]{};
       DWORD cr_sz = sizeof(cr_buf);
       if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_HEADER_NAME_BY_INDEX, cr_buf, &cr_sz, WINHTTP_NO_HEADER_INDEX)) {
@@ -322,10 +349,12 @@ bool HttpClient::probe_download(const std::string& url, int64_t& content_length,
           if (len > 0) content_length = len;
         }
       }
-      auto t0 = std::chrono::steady_clock::now();
       int64_t received = 0;
       std::vector<char> buf(32768);
       while (received < 262144) {
+        if (cancel_flag && cancel_flag->load()) break;
+        auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - t0).count() > timeout_ms) break;
         DWORD avail = 0;
         if (!WinHttpQueryDataAvailable(req, &avail) || avail == 0) break;
         DWORD want = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
@@ -334,7 +363,7 @@ bool HttpClient::probe_download(const std::string& url, int64_t& content_length,
         received += read;
       }
       auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-      if (received > 0) {
+      if (received > 0 && !(cancel_flag && cancel_flag->load())) {
         speed_bps = static_cast<double>(received) / std::max(elapsed, 0.001);
         ok = true;
       }
@@ -361,7 +390,7 @@ bool HttpClient::download_file(const std::string& url,
     return false;
   }
 
-  HINTERNET conn = WinHttpConnect(static_cast<HINTERNET>(session_), util::to_wide(host).c_str(), static_cast<INTERNET_PORT>(port), 0);
+  HINTERNET conn = WinHttpConnect(static_cast<HINTERNET>(session_.get()), util::to_wide(host).c_str(), static_cast<INTERNET_PORT>(port), 0);
   if (!conn) { error = "无法连接下载服务器。"; return false; }
   HINTERNET req = WinHttpOpenRequest(conn, L"GET", util::to_wide(path).c_str(), nullptr,
                                      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
