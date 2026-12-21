@@ -424,7 +424,23 @@ function NativeEntryPrompt({ onDone }: { onDone:(proceed:boolean) => void }) {
     </footer>
   </Modal>;
 }
-type UpdateDialog = { kind:'available'; status:DesktopUpdateStatus } | { kind:'installing'; status?:DesktopUpdateStatus } | { kind:'latest'; status:DesktopUpdateStatus; required?:string } | { kind:'error'; message:string; retry:'check'|'install' };
+type UpdateDialog =
+  | { kind:'available'; status:DesktopUpdateStatus }
+  | { kind:'installing'; status?:DesktopUpdateStatus }
+  | { kind:'latest'; status:DesktopUpdateStatus; required?:string }
+  | { kind:'manual'; currentVersion:string; latestVersion:string }
+  | { kind:'error'; message:string; retry:'check'|'install' };
+const majorVersion = (version?:string) => {
+  const match = /^v?(\d+)/i.exec(String(version || '').trim());
+  return match ? Number(match[1]) : Number.NaN;
+};
+const fallbackLatestVersion = () => (majorVersion(appVersion) >= 2 ? appVersion : '2.0.0');
+const isLegacyDesktopUpdate = (current?:string, latest?:string) => {
+  const cur = majorVersion(current);
+  if (!Number.isFinite(cur) || cur >= 2) return false;
+  const lat = majorVersion(latest || fallbackLatestVersion());
+  return !Number.isFinite(lat) || lat >= 2;
+};
 const updateSpeed = (bytes:number) => bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB/s` : bytes > 0 ? `${Math.max(1, Math.round(bytes / 1024))} KB/s` : '';
 const updateProgressText = (progress?:DesktopUpdateProgress) => {
   if (!progress) return '正在准备下载…';
@@ -436,23 +452,32 @@ const updateProgressText = (progress?:DesktopUpdateProgress) => {
 };
 function UpdatePrompt({ dialog, progress, onDismiss, onInstall }: { dialog:UpdateDialog; progress?:DesktopUpdateProgress; onDismiss:()=>void; onInstall:()=>void }) {
   const installing = dialog.kind === 'installing';
-  const status = dialog.kind === 'error' ? undefined : dialog.status;
-  const version = status?.latestVersion || status?.currentVersion || '';
+  const manual = dialog.kind === 'manual';
+  const status = dialog.kind === 'error' || dialog.kind === 'manual' ? undefined : dialog.status;
+  const version = manual ? dialog.latestVersion : (status?.latestVersion || status?.currentVersion || '');
   const title = dialog.kind === 'error' ? (dialog.retry === 'install' ? '更新未完成' : '检查更新') : dialog.kind === 'latest' ? '检查更新' : installing ? '正在更新 Piik-RTC' : `发现新版本 v${version}`;
-  const heading = dialog.kind === 'error' ? (dialog.retry === 'install' ? '更新未完成' : '检查更新失败') : dialog.kind === 'latest' ? '当前已是最新版本' : installing ? '正在下载更新' : '有新版本可用';
+  const heading = dialog.kind === 'error' ? (dialog.retry === 'install' ? '更新未完成' : '检查更新失败') : dialog.kind === 'latest' ? '当前已是最新版本' : manual ? '需要下载新版客户端' : installing ? '正在下载更新' : '有新版本可用';
+  const releasesUrl = 'https://github.com/Nth2Miss/Piik-RTC/releases/latest';
+  const proxyDownloadUrl = `https://gh-proxy.org/https://github.com/Nth2Miss/Piik-RTC/releases/download/v${version}/Piik-RTC-v${version}.exe`;
   return <Modal title={title} close={onDismiss}>
     <div className="sw-native-gate">
       <div className="sw-native-gate-head">
         <span className="sw-native-gate-icon"><Glyph name={dialog.kind === 'error' ? 'alert' : 'arrowDown'}/></span>
         <div><span className="sw-native-badge">应用更新</span><h3>{heading}</h3></div>
       </div>
-      {dialog.kind === 'error' ? <p>{dialog.message}</p> : dialog.kind === 'latest' ? <p>{dialog.required ? `当前版本 v${status?.currentVersion}，最新发布版本为 v${status?.latestVersion}，仍低于房间要求的 v${dialog.required}，请稍后再试。` : `当前版本 v${status?.currentVersion}，无需更新。`}</p> : <>
+      {dialog.kind === 'error' ? <p>{dialog.message}</p> : dialog.kind === 'latest' ? <p>{dialog.required ? `当前版本 v${status?.currentVersion}，最新发布版本为 v${status?.latestVersion}，仍低于房间要求的 v${dialog.required}，请稍后再试。` : `当前版本 v${status?.currentVersion}，无需更新。`}</p> : manual ? <>
+        <p>当前旧版 v{dialog.currentVersion}（WebView2）无法在应用内直接升级到纯 C++ 原生版 v{version}。请通过浏览器下载新版并直接运行替换旧程序（服务器设置会自动保留，首次需重新登录一次）。</p>
+      </> : <>
         <p>当前版本 v{status?.currentVersion}，最新版本 v{version}。更新完成后应用会自动重启。</p>
         {installing && <div className="sw-native-download"><div className="sw-native-progress"><span style={{ width:`${Math.max(0, Math.min(100, progress?.percent || 0))}%` }}/></div><small>{updateProgressText(progress)}</small></div>}
       </>}
     </div>
     <footer className="sw-dialog-footer">
-      {!installing && <Action icon="x" onClick={onDismiss}>{dialog.kind === 'available' ? '稍后更新' : '关闭'}</Action>}
+      {!installing && <Action icon="x" onClick={onDismiss}>{dialog.kind === 'available' || manual ? '稍后更新' : '关闭'}</Action>}
+      {manual && <>
+        <a className="lr-btn" href={releasesUrl} target="_blank" rel="noreferrer"><Glyph name="link"/><span className="lr-cap">GitHub Releases</span></a>
+        <a className="lr-btn is-primary" href={proxyDownloadUrl} target="_blank" rel="noreferrer"><Glyph name="arrowDown"/><span className="lr-cap">镜像加速下载</span></a>
+      </>}
       {(dialog.kind === 'available' || dialog.kind === 'error') && <Action icon="arrowDown" primary onClick={onInstall}>{dialog.kind === 'error' ? (dialog.retry === 'install' ? '重试下载' : '重试检查') : '立即更新'}</Action>}
     </footer>
   </Modal>;
@@ -490,6 +515,8 @@ function App({ service }: { service:RoomService }) {
   const [updateDialog,setUpdateDialog] = useState<UpdateDialog>();
   const [updateProgress,setUpdateProgress] = useState<DesktopUpdateProgress>();
   const [checkingUpdate,setCheckingUpdate] = useState(false);
+  const legacyDesktopVersion = useRef('');
+  const legacyPromptShown = useRef(false);
   const close = () => { setDialog(null); setTroubleshooting(false); };
   useEffect(() => {
     service.setNativeEntryGate(async provider => {
@@ -544,14 +571,43 @@ function App({ service }: { service:RoomService }) {
     try {
       const status = await bridge.checkUpdate({ manual });
       if (status.status === 'available') {
+        if (isLegacyDesktopUpdate(status.currentVersion, status.latestVersion)) {
+          legacyDesktopVersion.current = status.currentVersion;
+          const target = status.latestVersion || fallbackLatestVersion();
+          if (manual || !legacyPromptShown.current) {
+            legacyPromptShown.current = true;
+            setUpdateDialog({ kind:'manual', currentVersion:status.currentVersion, latestVersion:target });
+          } else {
+            setUpdateDialog(current => current?.kind === 'manual' ? { ...current, latestVersion:target } : current);
+          }
+          return;
+        }
         setUpdateDialog({ kind:'available', status });
         if (autoInstall) void startInstall(status);
       }
-      else if (manual && status.status === 'latest') setUpdateDialog({ kind:'latest', status, required:requiredVersion });
-      else if (manual && status.status === 'error') setUpdateDialog({ kind:'error', message:status.error || '检查更新失败，请稍后重试。', retry:'check' });
+      else if (manual && status.status === 'latest') {
+        if (isLegacyDesktopUpdate(status.currentVersion, requiredVersion || fallbackLatestVersion())) {
+          setUpdateDialog({ kind:'manual', currentVersion:status.currentVersion, latestVersion:requiredVersion || fallbackLatestVersion() });
+        } else {
+          setUpdateDialog({ kind:'latest', status, required:requiredVersion });
+        }
+      }
+      else if (manual && status.status === 'error') {
+        if (isLegacyDesktopUpdate(legacyDesktopVersion.current, requiredVersion || fallbackLatestVersion())) {
+          setUpdateDialog({ kind:'manual', currentVersion:legacyDesktopVersion.current, latestVersion:requiredVersion || fallbackLatestVersion() });
+        } else {
+          setUpdateDialog({ kind:'error', message:status.error || '检查更新失败，请稍后重试。', retry:'check' });
+        }
+      }
       else if (manual && status.status === 'disabled') setUpdateDialog({ kind:'error', message:'更新检查已被禁用（PIIK_DISABLE_UPDATE）。', retry:'check' });
     } catch (error) {
-      if (manual) setUpdateDialog({ kind:'error', message:errorText(error), retry:'check' });
+      if (manual) {
+        if (isLegacyDesktopUpdate(legacyDesktopVersion.current, requiredVersion || fallbackLatestVersion())) {
+          setUpdateDialog({ kind:'manual', currentVersion:legacyDesktopVersion.current, latestVersion:requiredVersion || fallbackLatestVersion() });
+        } else {
+          setUpdateDialog({ kind:'error', message:errorText(error), retry:'check' });
+        }
+      }
     } finally {
       if (manual) setCheckingUpdate(false);
     }
@@ -559,6 +615,15 @@ function App({ service }: { service:RoomService }) {
   useEffect(() => {
     const bridge = desktopBridge;
     if (!isDesktopApp || !bridge) return;
+    let active = true;
+    void bridge.getConfig?.().then(cfg => {
+      if (!active || !cfg?.version) return;
+      legacyDesktopVersion.current = cfg.version;
+      if (isLegacyDesktopUpdate(cfg.version) && !legacyPromptShown.current) {
+        legacyPromptShown.current = true;
+        setUpdateDialog({ kind:'manual', currentVersion:cfg.version, latestVersion:fallbackLatestVersion() });
+      }
+    }).catch(() => {});
     const offProgress = bridge.onUpdateProgress?.(value => {
       setUpdateProgress(value);
       setUpdateDialog(current => current && (current.kind === 'available' || current.kind === 'error') ? { kind:'installing', status:current.kind === 'available' ? current.status : undefined } : current);
@@ -566,7 +631,7 @@ function App({ service }: { service:RoomService }) {
     const offError = bridge.onUpdateError?.(info => setUpdateDialog({ kind:'error', message:info.message || '更新下载失败，请稍后重试。', retry:'install' }));
     const offRequested = bridge.onUpdateRequested?.(() => { void checkForUpdate(true); });
     void checkForUpdate(false);
-    return () => { offProgress?.(); offError?.(); offRequested?.(); };
+    return () => { active = false; offProgress?.(); offError?.(); offRequested?.(); };
   }, [checkForUpdate]);
   const installUpdate = async () => {
     const bridge = desktopBridge;
