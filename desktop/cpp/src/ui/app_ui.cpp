@@ -1015,6 +1015,18 @@ void AppUI::join_room(const Room& room) {
                           next.push_back(std::move(item));
                         }
                         participants_ = std::move(next);
+                        if (selected_uid_ != 0) {
+                          bool still_here = false;
+                          for (const auto& p : participants_) if (p.uid == selected_uid_) { still_here = true; break; }
+                          if (!still_here) {
+                            selected_uid_ = 0;
+                            active_remote_stream_.clear();
+                            renderer_.clear_video();
+                            for (const auto& p : participants_) {
+                              if (p.uid != my_uid_ && p.sharing && !p.stream_id.empty()) { select_participant(p.uid); break; }
+                            }
+                          }
+                        }
                         mark_dirty();
                       } else if (type == "closed") {
                         std::string reason = msg["reason"].str("房间已关闭。");
@@ -1059,8 +1071,12 @@ void AppUI::join_room(const Room& room) {
               if (published && selected_uid_ == 0) {
                 select_participant(uid);
               } else if (!published && selected_uid_ == uid) {
+                selected_uid_ = 0;
                 active_remote_stream_.clear();
                 renderer_.clear_video();
+                for (const auto& p : participants_) {
+                  if (p.uid != my_uid_ && p.sharing && !p.stream_id.empty()) { select_participant(p.uid); break; }
+                }
               }
             }
             mark_dirty();
@@ -1068,14 +1084,18 @@ void AppUI::join_room(const Room& room) {
         };
         cb.on_user_left = [this](uint32_t uid) {
           post_ui([this, uid] {
-            if (selected_uid_ == uid) {
-              selected_uid_ = 0;
-              active_remote_stream_.clear();
-              renderer_.clear_video();
-            }
+            bool was_sel = (selected_uid_ == uid);
             participants_.erase(std::remove_if(participants_.begin(), participants_.end(),
                                                [uid](const Participant& p) { return p.uid == uid; }),
                                 participants_.end());
+            if (was_sel) {
+              selected_uid_ = 0;
+              active_remote_stream_.clear();
+              renderer_.clear_video();
+              for (const auto& p : participants_) {
+                if (p.uid != my_uid_ && p.sharing && !p.stream_id.empty()) { select_participant(p.uid); break; }
+              }
+            }
             mark_dirty();
           });
         };
@@ -1103,7 +1123,7 @@ void AppUI::join_room(const Room& room) {
           rtc_state_ = "原生组件不可用";
           show_notice(err, true);
         }
-        volc_.set_playback_volume(config_.prefs.muted ? 0 : config_.prefs.volume);
+        volc_.set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
       } else {
         rtc_connecting_ = false;
         rtc_state_ = "需原生插件";
@@ -1350,6 +1370,7 @@ void AppUI::select_participant(uint32_t uid) {
   }
   selected_uid_ = uid;
   paused_ = false;
+  volc_.set_playback_volume(config_.prefs.muted ? 0 : config_.prefs.volume);
   renderer_.clear_video();
   if (uid != my_uid_) {
     for (const auto& p : participants_) {
@@ -1362,19 +1383,50 @@ void AppUI::select_participant(uint32_t uid) {
       }
     }
   }
+  send_presence();
   mark_dirty();
 }
 
 void AppUI::send_presence() {
   if (current_room_.id.empty() || session_key_.empty()) return;
+  LocalVideoStats ls;
+  RemoteVideoStats rs;
+  {
+    std::lock_guard<std::mutex> lock(stats_gate_);
+    ls = local_stats_;
+    rs = remote_stats_;
+  }
+  json::Value media = json::Value::object();
+  media["connected"] = rtc_connected_ || rtc_connecting_ || sharing_ || selected_uid_ != 0;
+  if (selected_uid_ != 0) media["selected"] = static_cast<int64_t>(selected_uid_);
+  if (rs.width > 0 && rs.height > 0) {
+    media["width"] = rs.width;
+    media["height"] = rs.height;
+  }
+  if (sharing_ && ls.width > 0 && ls.height > 0) {
+    media["publishWidth"] = ls.width;
+    media["publishHeight"] = ls.height;
+  }
   json::Value body = json::Value::object();
   body["type"] = "presence";
   body["sessionKey"] = session_key_;
   body["sharing"] = sharing_;
+  body["media"] = std::move(media);
   if (!ws_.send_json(body)) {
     std::string rid = current_room_.id;
-    std::thread([this, rid, body] {
-      http_.post("/api/rooms/" + rid + "/presence", body);
+    std::string skey = session_key_;
+    std::thread([this, rid, skey, body] {
+      auto resp = http_.post("/api/rooms/" + rid + "/presence", body);
+      if (shutting_down_.load()) return;
+      if (!resp.ok() && (resp.status == 403 || resp.status == 404)) {
+        std::string msg = resp.error.empty() ? "房间已关闭。" : resp.error;
+        post_ui([this, rid, skey, msg] {
+          if (view_ == View::Room && current_room_.id == rid && session_key_ == skey) {
+            leave_room();
+            show_notice(msg, true);
+          }
+        });
+      }
     }).detach();
   }
 }
@@ -2511,18 +2563,22 @@ void AppUI::draw_room() {
     bx -= 8.0f;
     draw_slider(D2D1::RectF(bx - 68, pby + 6, bx, pby + 26), config_.prefs.volume, 0, 100, [this](int v) {
       config_.prefs.volume = v;
-      volc_.set_playback_volume(config_.prefs.muted ? 0 : v);
+      volc_.set_playback_volume((paused_ || config_.prefs.muted) ? 0 : v);
       config_.save();
       mark_dirty();
     }, true);
     bx -= 76.0f;
     pbtn(config_.prefs.muted ? Icon::SpeakerOff : Icon::Speaker, config_.prefs.muted, false, [this] {
       config_.prefs.muted = !config_.prefs.muted;
-      volc_.set_playback_volume(config_.prefs.muted ? 0 : config_.prefs.volume);
+      volc_.set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
       config_.save();
       mark_dirty();
     });
-    pbtn(paused_ ? Icon::Play : Icon::Pause, paused_, !renderer_.has_video(), [this] { paused_ = !paused_; mark_dirty(); });
+    pbtn(paused_ ? Icon::Play : Icon::Pause, paused_, !renderer_.has_video(), [this] {
+      paused_ = !paused_;
+      volc_.set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
+      mark_dirty();
+    });
     return;
   }
 
@@ -2684,7 +2740,7 @@ void AppUI::draw_room() {
     float vol_w = tight_pb ? 40.0f : 68.0f;
     draw_slider(D2D1::RectF(bx - vol_w, pby + 6, bx, pby + btn_sz - 6), config_.prefs.volume, 0, 100, [this](int v) {
       config_.prefs.volume = v;
-      volc_.set_playback_volume(config_.prefs.muted ? 0 : v);
+      volc_.set_playback_volume((paused_ || config_.prefs.muted) ? 0 : v);
       config_.save();
       mark_dirty();
     }, true);
@@ -2692,11 +2748,15 @@ void AppUI::draw_room() {
   }
   pbtn(config_.prefs.muted ? Icon::SpeakerOff : Icon::Speaker, config_.prefs.muted, false, config_.prefs.muted ? "取消静音" : "静音", [this] {
     config_.prefs.muted = !config_.prefs.muted;
-    volc_.set_playback_volume(config_.prefs.muted ? 0 : config_.prefs.volume);
+    volc_.set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
     config_.save();
     mark_dirty();
   });
-  pbtn(paused_ ? Icon::Play : Icon::Pause, paused_, !renderer_.has_video(), paused_ ? "播放" : "暂停本机播放", [this] { paused_ = !paused_; mark_dirty(); });
+  pbtn(paused_ ? Icon::Play : Icon::Pause, paused_, !renderer_.has_video(), paused_ ? "播放" : "暂停本机播放", [this] {
+    paused_ = !paused_;
+    volc_.set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
+    mark_dirty();
+  });
 
   // Control dock capsule (.lr-host-share-controls) — exact vertical divider between action & tool docks
   float dy = std::min(tv_frame.bottom + (10.0f + 2.0f * wt), H - dock_h - 14.0f);
@@ -3187,7 +3247,7 @@ void AppUI::draw_modal_settings() {
     draw_slider(D2D1::RectF(px + 30.0f, y + 2.0f, pr - 76.0f, y + 30.0f), draft_prefs_.volume, 0, 100, [this](int v) {
       draft_prefs_.volume = v;
       config_.prefs.volume = v;
-      volc_.set_playback_volume(draft_prefs_.muted ? 0 : v);
+      volc_.set_playback_volume((paused_ || draft_prefs_.muted) ? 0 : v);
       mark_dirty();
     }, false);
     renderer_.draw_text(std::to_string(draft_prefs_.volume) + "%", D2D1::RectF(pr - 66.0f, y, pr, y + 32.0f), t.ink, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Right, true, true, true);
@@ -3196,7 +3256,7 @@ void AppUI::draw_modal_settings() {
     draw_switch_item(D2D1::RectF(px, y, px + 220, y + 36), "静音观看", draft_prefs_.muted, [this] {
       draft_prefs_.muted = !draft_prefs_.muted;
       config_.prefs.muted = draft_prefs_.muted;
-      volc_.set_playback_volume(draft_prefs_.muted ? 0 : draft_prefs_.volume);
+      volc_.set_playback_volume((paused_ || draft_prefs_.muted) ? 0 : draft_prefs_.volume);
       mark_dirty();
     });
   }
@@ -3216,7 +3276,7 @@ void AppUI::draw_modal_settings() {
     config_.prefs.volume = draft_prefs_.volume;
     config_.prefs.muted = draft_prefs_.muted;
     config_.prefs.fit = draft_prefs_.fit;
-    volc_.set_playback_volume(config_.prefs.muted ? 0 : config_.prefs.volume);
+    volc_.set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
     config_.save();
     mark_dirty();
   }, true);
@@ -3224,7 +3284,7 @@ void AppUI::draw_modal_settings() {
   draw_button(D2D1::RectF(pr - 118, card.bottom - 58, pr, card.bottom - 14), "保存设置", Icon::Check, true, false, false, false, [this] {
     config_.prefs = draft_prefs_;
     config_.save();
-    volc_.set_playback_volume(config_.prefs.muted ? 0 : config_.prefs.volume);
+    volc_.set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
     modal_ = Modal::None;
     mark_dirty();
   }, true);
@@ -3393,18 +3453,20 @@ void AppUI::draw_modal_capture() {
   renderer_.draw_text("音频", D2D1::RectF(sx, sy, sr, sy + 18), t.ink, 12.0f, DWRITE_FONT_WEIGHT_BOLD);
   sy += 24;
   if (picker_tab_ == "window") {
-    bool app_ok = (selected_src == nullptr || selected_src->pid > 0);
+    bool app_ok = sources_.process_loopback_supported && (selected_src == nullptr || selected_src->pid > 0);
     draw_checkbox(D2D1::RectF(sx, sy, sr, sy + 24), "共享该程序的声音", picker_audio_ && app_ok, !app_ok, [this] { picker_audio_ = !picker_audio_; mark_dirty(); });
     sy += 30;
     D2D1_RECT_F an{sx, sy, sr, sy + 56};
     renderer_.fill_round(an, 10.0f, t.wall2);
-    renderer_.draw_text("只采集所选程序及其子进程的声音；部分程序把声音放在独立进程里时可能采集不到。",
+    renderer_.draw_text(!sources_.process_loopback_supported
+                            ? "共享单个程序声音需要 Windows 10 2004（19041）及以上，当前可改用「屏幕」共享系统声音。"
+                            : "只采集所选程序及其子进程的声音；部分程序把声音放在独立进程里时可能采集不到。",
                         D2D1::RectF(an.left + 11, an.top + 8, an.right - 11, an.bottom - 8), t.muted, 11.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, false);
   } else {
     draw_checkbox(D2D1::RectF(sx, sy, sr, sy + 24), "共享系统声音", picker_audio_, false, [this] { picker_audio_ = !picker_audio_; mark_dirty(); });
     sy += 30;
     if (picker_audio_) {
-      bool filt_ready = !sources_.apps.empty();
+      bool filt_ready = sources_.process_loopback_supported && !sources_.apps.empty();
       draw_checkbox(D2D1::RectF(sx, sy, sr, sy + 24), "过滤语音软件的声音", picker_filter_voice_ && filt_ready, !filt_ready, [this] { picker_filter_voice_ = !picker_filter_voice_; mark_dirty(); });
       sy += 30;
       if (picker_filter_voice_ && filt_ready) {
