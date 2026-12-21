@@ -1,21 +1,24 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { gzipSync } from 'node:zlib';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { quotePowerShell, windowsArchiveCommand } from './windows-archive.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
-const helperProject = path.join(root, 'desktop', 'native', 'PiikAudio', 'PiikAudio.csproj');
-const helperOutput = path.join(root, 'desktop', 'bin');
-const helperExe = path.join(helperOutput, 'PiikAudio.exe');
-const hostProject = path.join(root, 'desktop', 'PiikRTC', 'PiikRTC.csproj');
-const hostExe = path.join(root, 'desktop', 'PiikRTC', 'bin', 'Release', 'net48', 'Piik.exe');
-const resource = path.join(root, 'desktop', 'PiikRTC', 'Resources', 'PiikAudio.exe.gz');
+const cppSource = path.join(root, 'desktop', 'cpp');
+const cppBuild = path.join(cppSource, 'build');
+const builtExe = path.join(cppBuild, 'PiikNative.exe');
 const release = path.join(root, 'release');
+const componentVersion = '3.60.107';
+const sdkVersion = '3.60.107.2100';
+const sdkHeader = path.join(root, '.cache', 'volc-native', 'volc-native-sdk', `VolcEngineRTC_Windows_${sdkVersion}`, 'VolcEngineRTC', 'include', 'bytertc_engine.h');
 
-function run(command, args) {
-  const result = spawnSync(command, args, { cwd: root, stdio: 'inherit' });
+function run(command, args, extraEnv = {}) {
+  const result = spawnSync(command, args, {
+    cwd: root,
+    stdio: 'inherit',
+    env: { ...process.env, ...extraEnv },
+  });
   if (result.error) {
     console.error('无法运行 ' + command + '：' + result.error.message);
     process.exit(1);
@@ -45,11 +48,6 @@ if (versionOverride && !/^\d+\.\d+\.\d+$/.test(versionOverride)) {
   process.exit(1);
 }
 const packageVersion = versionOverride || JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version;
-// The native runtime is versioned independently; only its own changes bump it.
-const componentVersionFile = path.join(root, 'desktop', 'native', 'PiikVolc', 'component-version.txt');
-const componentVersion = existsSync(componentVersionFile)
-  ? readFileSync(componentVersionFile, 'utf8').trim()
-  : packageVersion;
 
 function parseServer(value) {
   const text = String(value || '').trim();
@@ -78,40 +76,60 @@ if (!embeddedServer && process.env.npm_lifecycle_event === 'desktop:build:embed'
   process.exit(1);
 }
 
-const cachedAudio = process.env.PIIK_SKIP_AUDIO_BUILD === '1' && existsSync(helperExe) && existsSync(resource);
-if (cachedAudio) {
-  console.log('音频组件：使用缓存');
-} else {
-  rmSync(helperOutput, { recursive: true, force: true });
-  mkdirSync(helperOutput, { recursive: true });
-  run('dotnet', [
-    'publish', helperProject,
-    '-c', 'Release',
-    '-r', 'win-x64',
-    '--self-contained', 'true',
-    '-p:PublishSingleFile=true',
-    '-p:PublishTrimmed=true',
-    '-p:TrimMode=partial',
-    '-p:DebugType=None',
-    '-p:DebugSymbols=false',
-    '-o', helperOutput,
-  ]);
-  if (!existsSync(helperExe)) {
-    console.error('音频组件没有生成：' + helperExe);
-    process.exit(1);
-  }
-
-  const raw = readFileSync(helperExe);
-  const compressed = gzipSync(raw, { level: 9 });
-  writeFileSync(resource, compressed);
-  console.log(`音频组件：${(raw.length / 1024 / 1024).toFixed(1)} MB -> 压缩 ${(compressed.length / 1024 / 1024).toFixed(1)} MB`);
+if (process.platform !== 'win32') {
+  console.error('C++ 原生桌面端构建需要 Windows 和 Visual Studio C++ Build Tools。');
+  process.exit(1);
 }
 
-run('dotnet', ['build', hostProject, '-c', 'Release', '-v', 'minimal',
-  ...(packageVersion ? ['-p:Version=' + packageVersion] : []),
-  ...(embeddedServer ? ['-p:PiikDefaultServerUrl=' + embeddedServer] : [])]);
-if (!existsSync(hostExe)) {
-  console.error('桌面端没有生成：' + hostExe);
+if (!existsSync(sdkHeader) || process.argv.includes('--native-rtc')) {
+  run(process.execPath, [path.join(root, 'scripts', 'build-native-rtc.mjs')]);
+}
+
+const vswhere = path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft Visual Studio', 'Installer', 'vswhere.exe');
+const found = spawnSync(vswhere, ['-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-find', 'VC\\Auxiliary\\Build\\vcvars64.bat'], { encoding: 'utf8', windowsHide: true });
+const vcvars = found.stdout?.trim().split(/\r?\n/)[0];
+if (!vcvars || !existsSync(vcvars)) {
+  console.error('未找到 Visual Studio 2022 x64 C++ 编译工具。');
+  process.exit(1);
+}
+
+const vsRoot = path.resolve(path.dirname(vcvars), '..', '..', '..');
+const vsCmakeDir = path.join(vsRoot, 'Common7', 'IDE', 'CommonExtensions', 'Microsoft', 'CMake');
+const pyDir = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python');
+const extraBins = [
+  path.join(vsCmakeDir, 'CMake', 'bin'),
+  path.join(vsCmakeDir, 'Ninja'),
+  path.join(process.env['ProgramFiles'] || 'C:\\Program Files', 'CMake', 'bin'),
+  path.join(pyDir, 'Python312', 'Scripts'),
+  path.join(pyDir, 'Python311', 'Scripts'),
+].filter(p => p && existsSync(p));
+const buildEnv = extraBins.length ? { PATH: `${extraBins.join(';')};${process.env.PATH || ''}` } : {};
+
+const cmakeArgs = [
+  `-S "${cppSource}"`,
+  `-B "${cppBuild}"`,
+  '-G Ninja',
+  '-DCMAKE_BUILD_TYPE=Release',
+  `-DPIIK_DEFAULT_SERVER_URL="${embeddedServer}"`,
+  `-DPIIK_APP_VERSION_OVERRIDE="${versionOverride}"`,
+].join(' ');
+
+mkdirSync(cppBuild, { recursive: true });
+const batchPath = path.join(cppBuild, 'run-build.cmd');
+writeFileSync(batchPath, [
+  '@echo off',
+  `call "${vcvars}" >nul`,
+  'if errorlevel 1 exit /b %errorlevel%',
+  `cmake ${cmakeArgs}`,
+  'if errorlevel 1 exit /b %errorlevel%',
+  `cmake --build "${cppBuild}" --parallel`,
+  'exit /b %errorlevel%',
+].join('\r\n') + '\r\n');
+
+run('cmd.exe', ['/d', '/c', batchPath], buildEnv);
+
+if (!existsSync(builtExe)) {
+  console.error('桌面端没有生成：' + builtExe);
   process.exit(1);
 }
 
@@ -120,7 +138,7 @@ if (embeddedServer) console.log(`内嵌服务端：${embeddedServer}`);
 
 mkdirSync(release, { recursive: true });
 const target = path.join(release, packageVersion ? `Piik-RTC-v${packageVersion}.exe` : 'Piik-RTC.exe');
-const executable = readFileSync(hostExe);
+const executable = readFileSync(builtExe);
 writeFileSync(target, executable);
 const manifest = path.join(release, 'version.json');
 const writeManifest = native => writeFileSync(manifest, JSON.stringify({
@@ -131,16 +149,9 @@ const writeManifest = native => writeFileSync(manifest, JSON.stringify({
   ...(native ? { native } : {}),
 }) + '\n');
 writeManifest();
-console.log(`单文件桌面端：${target}（${(statSync(target).size / 1024 / 1024).toFixed(2)} MB）`);
+console.log(`原生桌面端：${target}（${(statSync(target).size / 1024 / 1024).toFixed(2)} MB）`);
 console.log(`版本清单：${manifest}`);
-if (process.argv.includes('--native-rtc')) {
-  run(process.execPath, [path.join(root, 'scripts', 'build-native-rtc.mjs')]);
-  const generated = path.join(release, `native-volc-v${componentVersion}.json`);
-  if (!existsSync(generated)) {
-    console.error('原生组件包清单没有生成：' + generated);
-    process.exit(1);
-  }
-}
+
 const nativeMeta = path.join(release, `native-volc-v${componentVersion}.json`);
 const nativeZip = path.join(release, `native-volc-v${componentVersion}.zip`);
 if (existsSync(nativeMeta) && existsSync(nativeZip)) {
@@ -154,7 +165,7 @@ if (existsSync(nativeMeta) && existsSync(nativeZip)) {
     url: `https://github.com/Nth2Miss/Piik-RTC/releases/download/v${packageVersion}/${native.file}`,
   });
 }
-if (process.argv.includes('--native-test-bundle') && process.argv.includes('--native-rtc')) {
+if (process.argv.includes('--native-test-bundle') && existsSync(path.join(release, 'native-volc'))) {
   const archive = path.join(release, `Piik-RTC-native-v${packageVersion}.zip`);
   run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', windowsArchiveCommand(`Compress-Archive -LiteralPath ${quotePowerShell(target)},${quotePowerShell(path.join(release, 'native-volc'))} -DestinationPath ${quotePowerShell(archive)} -Force`)]);
   console.log(`原生测试压缩包：${archive}（${(statSync(archive).size / 1024 / 1024).toFixed(2)} MB）`);

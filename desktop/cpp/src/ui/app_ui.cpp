@@ -1533,7 +1533,12 @@ void AppUI::on_fullscreen_toggle() {
 
 void AppUI::on_context_menu(int screen_x, int screen_y) {
   HMENU menu = CreatePopupMenu();
-  AppendMenuW(menu, MF_STRING, kCmdServerSetup, L"服务器设置…");
+  if (config_.server_locked) {
+    std::wstring label = L"服务器：" + util::to_wide(config_.server_url);
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, kCmdServerSetup, label.c_str());
+  } else {
+    AppendMenuW(menu, MF_STRING, kCmdServerSetup, L"服务器设置…");
+  }
   AppendMenuW(menu, MF_STRING, kCmdForgetAuth, L"清除保存的登录信息…");
   AppendMenuW(menu, MF_STRING, kCmdReload, L"重新加载");
   AppendMenuW(menu, MF_STRING, kCmdCheckUpdate, L"检查更新…");
@@ -1546,6 +1551,7 @@ void AppUI::on_context_menu(int screen_x, int screen_y) {
 void AppUI::on_command(UINT id) {
   switch (id) {
     case kCmdServerSetup:
+      if (config_.server_locked) break;
       leave_room();
       view_ = View::Setup;
       focused_input_ = "server";
@@ -2046,11 +2052,21 @@ void AppUI::draw_setup() {
   renderer_.draw_text("连接你的小客厅", D2D1::RectF(px, card.top + 22, pr, card.top + 48), t.ink, 18.0f, DWRITE_FONT_WEIGHT_BOLD);
   renderer_.draw_text("需要连接一个已部署的 Piik-RTC 服务。", D2D1::RectF(px, card.top + 48, pr, card.top + 70), t.muted, 12.5f);
   renderer_.draw_text("服务器地址", D2D1::RectF(px, card.top + 88, pr, card.top + 108), t.muted, 12.0f, DWRITE_FONT_WEIGHT_BOLD);
-  draw_input("server", D2D1::RectF(px, card.top + 112, pr, card.top + 160), server_input_, "https://piik.example.com", Icon::Link);
-  renderer_.draw_text("邀请链接和房间数据来自同一台服务器。在窗口内右键打开菜单。", D2D1::RectF(px, card.top + 168, pr, card.top + 190), t.muted, 11.5f);
+  if (config_.server_locked) {
+    server_input_ = config_.server_url;
+    D2D1_RECT_F locked_r{px, card.top + 112, pr, card.top + 160};
+    renderer_.fill_round(locked_r, 18.0f, t.wall);
+    renderer_.stroke_round(locked_r, 18.0f, t.line, 1.5f);
+    renderer_.draw_icon(Icon::Lock, locked_r.left + 22.0f, (locked_r.top + locked_r.bottom) * 0.5f, 17.0f, t.muted, 1.8f);
+    renderer_.draw_text(server_input_, D2D1::RectF(locked_r.left + 40.0f, locked_r.top, locked_r.right - 14.0f, locked_r.bottom), t.ink, 14.0f);
+    renderer_.draw_text("该客户端已绑定上述服务器地址（忽略本机配置和启动参数）。", D2D1::RectF(px, card.top + 168, pr, card.top + 190), t.muted, 11.5f);
+  } else {
+    draw_input("server", D2D1::RectF(px, card.top + 112, pr, card.top + 160), server_input_, "https://piik.example.com", Icon::Link);
+    renderer_.draw_text("邀请链接和房间数据来自同一台服务器。在窗口内右键打开菜单。", D2D1::RectF(px, card.top + 168, pr, card.top + 190), t.muted, 11.5f);
+  }
 
-  draw_button(D2D1::RectF(px, card.top + 206, pr, card.top + 254), busy_.load() ? "正在连接…" : "连接", Icon::ArrowRight, true, false, false, busy_.load(), [this] {
-    connect_server(server_input_);
+  draw_button(D2D1::RectF(px, card.top + 206, pr, card.top + 254), busy_.load() ? "正在连接…" : (config_.server_locked ? "重试连接" : "连接"), Icon::ArrowRight, true, false, false, busy_.load(), [this] {
+    connect_server(config_.server_locked ? config_.server_url : server_input_);
   });
 
   if (!inline_error_.empty()) {
@@ -3786,7 +3802,7 @@ void AppUI::render() {
 }
 
 std::string* AppUI::focused_value() {
-  if (focused_input_ == "server") return &server_input_;
+  if (focused_input_ == "server") return config_.server_locked ? nullptr : &server_input_;
   if (focused_input_ == "auth_user") return &auth_user_;
   if (focused_input_ == "auth_pass") return &auth_pass_;
   if (focused_input_ == "username") return &name_input_;

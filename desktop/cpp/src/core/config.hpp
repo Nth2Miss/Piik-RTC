@@ -8,6 +8,7 @@ namespace piik {
 
 struct AppConfig {
   std::string server_url;
+  bool server_locked = false;
   bool remember_auth = true;
   bool dark_theme = false;
   bool theme_overridden = false;
@@ -21,11 +22,32 @@ struct AppConfig {
   static std::wstring config_path() {
     return util::data_directory() + L"\\config.json";
   }
+  static std::wstring server_lock_path() {
+    return util::data_directory() + L"\\server.lock";
+  }
   static std::wstring native_config_path() {
     return util::data_directory() + L"\\native-config.json";
   }
   static std::wstring auth_path() {
     return util::data_directory() + L"\\native-auth.json";
+  }
+
+  static std::string embedded_default_server() {
+#ifdef PIIK_DEFAULT_SERVER_URL
+    return util::normalize_origin(PIIK_DEFAULT_SERVER_URL);
+#else
+    return {};
+#endif
+  }
+
+  static std::string read_server_lock() {
+    std::string raw = util::read_text_file(server_lock_path());
+    if (raw.empty()) return {};
+    return util::normalize_origin(raw);
+  }
+
+  static void write_server_lock(const std::string& origin) {
+    if (!origin.empty()) util::write_text_file(server_lock_path(), origin + "\n");
   }
 
   void load(const std::wstring& cmd_server = L"") {
@@ -71,16 +93,32 @@ struct AppConfig {
       }
     }
 
-    // Command line --server= or env PIIK_SERVER_URL override
-    if (!cmd_server.empty()) {
-      auto norm = util::normalize_origin(util::to_utf8(cmd_server));
-      if (!norm.empty()) server_url = norm;
-    } else if (server_url.empty()) {
-      wchar_t env[512]{};
-      DWORD n = GetEnvironmentVariableW(L"PIIK_SERVER_URL", env, 512);
-      if (n > 0 && n < 512) {
-        auto norm = util::normalize_origin(util::to_utf8(env));
+    // Server URL resolution (exact parity with legacy Config.cs):
+    // 1) Embedded compile-time URL locks server & writes server.lock (ignores config, --server, PIIK_SERVER_URL)
+    // 2) Existing server.lock locks server across updates
+    // 3) Unlocked priority: --server= CLI arg > PIIK_SERVER_URL env > saved config.json
+    std::string embedded = embedded_default_server();
+    std::string persisted_lock = read_server_lock();
+    if (!embedded.empty()) {
+      server_url = embedded;
+      server_locked = true;
+      write_server_lock(server_url);
+    } else if (!persisted_lock.empty()) {
+      server_url = persisted_lock;
+      server_locked = true;
+      write_server_lock(server_url);
+    } else {
+      server_locked = false;
+      if (!cmd_server.empty()) {
+        auto norm = util::normalize_origin(util::to_utf8(cmd_server));
         if (!norm.empty()) server_url = norm;
+      } else {
+        wchar_t env[512]{};
+        DWORD n = GetEnvironmentVariableW(L"PIIK_SERVER_URL", env, 512);
+        if (n > 0 && n < 512) {
+          auto norm = util::normalize_origin(util::to_utf8(env));
+          if (!norm.empty()) server_url = norm;
+        }
       }
     }
   }

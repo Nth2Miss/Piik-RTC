@@ -10,15 +10,19 @@ if(MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
-# Read version from root package.json when available
+# Read version from root package.json when available (overridable via -DPIIK_APP_VERSION_OVERRIDE=x.y.z)
 set(PIIK_APP_VERSION "1.2.8")
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../package.json")
+set(PIIK_APP_VERSION_OVERRIDE "" CACHE STRING "Optional semantic version override")
+if(PIIK_APP_VERSION_OVERRIDE MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+  set(PIIK_APP_VERSION "${PIIK_APP_VERSION_OVERRIDE}")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../package.json")
   file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../package.json" PKG_JSON)
   string(REGEX MATCH "\"version\"[ \t]*:[ \t]*\"([0-9]+\\.[0-9]+\\.[0-9]+)\"" _ver_match "${PKG_JSON}")
   if(CMAKE_MATCH_1)
     set(PIIK_APP_VERSION "${CMAKE_MATCH_1}")
   endif()
 endif()
+set(PIIK_DEFAULT_SERVER_URL "" CACHE STRING "Optional embedded locked server URL")
 
 # Optional cached VolcEngineRTC headers for building VolcProvider (runtime loads DLL dynamically)
 set(VOLC_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../.cache/volc-native/volc-native-sdk/VolcEngineRTC_Windows_3.60.107.2100/VolcEngineRTC" CACHE PATH "Path to VolcEngineRTC Windows SDK")
@@ -59,6 +63,7 @@ target_compile_definitions(PiikNative PRIVATE
   _WIN32_WINNT=0x0A00
   NTDDI_VERSION=0x0A00000B
   PIIK_APP_VERSION="${PIIK_APP_VERSION}"
+  PIIK_DEFAULT_SERVER_URL="${PIIK_DEFAULT_SERVER_URL}"
 )
 
 target_link_libraries(PiikNative PRIVATE

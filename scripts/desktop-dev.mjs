@@ -9,9 +9,10 @@ const { version } = JSON.parse(readFileSync(path.join(root, 'package.json'), 'ut
 const executable = path.join(root, 'release', `Piik-RTC-v${version}.exe`);
 
 function newestSourceTime(directory) {
+  if (!existsSync(directory)) return 0;
   let newest = 0;
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
-    if (entry.name === 'bin' || entry.name === 'obj') continue;
+    if (entry.name === 'build' || entry.name === '.git') continue;
     const full = path.join(directory, entry.name);
     newest = Math.max(newest, entry.isDirectory() ? newestSourceTime(full) : statSync(full).mtimeMs);
   }
@@ -20,12 +21,11 @@ function newestSourceTime(directory) {
 
 const builtAt = existsSync(executable) ? statSync(executable).mtimeMs : 0;
 const needsBuild = !builtAt
-  || newestSourceTime(path.join(root, 'desktop')) > builtAt
-  || statSync(path.join(root, 'public', 'favicon.ico')).mtimeMs > builtAt
+  || newestSourceTime(path.join(root, 'desktop', 'cpp')) > builtAt
   || statSync(path.join(root, 'scripts', 'build-desktop.mjs')).mtimeMs > builtAt;
 
 if (needsBuild) {
-  console.log(builtAt ? '桌面端源码有更新，正在重新构建…' : '单文件桌面端尚未构建，正在构建…');
+  console.log(builtAt ? 'C++ 桌面端源码有更新，正在重新编译…' : 'C++ 桌面端尚未编译，正在构建…');
   const build = spawnSync(process.execPath, [path.join(root, 'scripts', 'build-desktop.mjs')], { stdio: 'inherit', cwd: root });
   if (build.status !== 0) process.exit(build.status ?? 1);
 }
@@ -79,8 +79,8 @@ async function waitForServer() {
 
 try {
   await waitForServer();
-  console.log(`桌面端连接到 ${url}，WebView2 调试端口 9222`);
-  app = spawn(executable, [`--server=${url}`, '--debug'], { cwd: root, stdio: 'inherit' });
+  console.log(`C++ 桌面端连接到 ${url}`);
+  app = spawn(executable, [`--server=${url}`], { cwd: root, stdio: 'inherit' });
   app.on('exit', code => stop(code ?? 0));
   app.on('error', error => {
     console.error('无法启动桌面端：', error.message);
