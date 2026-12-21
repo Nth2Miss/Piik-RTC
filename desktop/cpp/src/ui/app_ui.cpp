@@ -1719,7 +1719,7 @@ void AppUI::start_update_install() {
   update_kind_ = UpdateDialogKind::Installing;
   update_error_.clear();
   update_progress_ = -1.0f;
-  update_progress_stage_ = "正在连接更新下载线路…";
+  update_progress_stage_ = "正在测速选择最快的下载线路…";
   update_downloaded_bytes_ = 0;
   update_total_bytes_ = 0;
   update_speed_bps_ = 0.0;

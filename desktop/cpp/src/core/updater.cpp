@@ -22,8 +22,10 @@ constexpr const char* kVersionUrl = "https://github.com/Nth2Miss/Piik-RTC/releas
 constexpr const char* kReleasesAtomUrl = "https://github.com/Nth2Miss/Piik-RTC/releases.atom";
 
 const char* kProxyBases[] = {
-    "https://v4.gh-proxy.org/",
     "https://gh-proxy.org/",
+    "https://v4.gh-proxy.org/",
+    "https://v6.gh-proxy.org/",
+    "https://cdn.gh-proxy.org/",
 };
 
 bool is_hex64(const std::string& s) {
@@ -178,12 +180,13 @@ bool find_verified_release(net::HttpClient& http,
     bool is_api;
     int timeout_ms;
   } routes[] = {
-      {std::string("https://v4.gh-proxy.org/") + manifest, false, 7000},
-      {std::string("https://v4.gh-proxy.org/") + api, true, 7000},
-      {std::string("https://gh-proxy.org/") + manifest, false, 7000},
       {std::string("https://gh-proxy.org/") + api, true, 7000},
-      {manifest, false, 7000},
+      {std::string("https://gh-proxy.org/") + manifest, false, 7000},
+      {std::string("https://v4.gh-proxy.org/") + manifest, false, 7000},
+      {std::string("https://v6.gh-proxy.org/") + manifest, false, 7000},
+      {std::string("https://cdn.gh-proxy.org/") + manifest, false, 7000},
       {api, true, 7000},
+      {manifest, false, 7000},
   };
   for (const auto& r : routes) {
     if (cancel_flag.load()) return false;
@@ -327,12 +330,13 @@ UpdateCheckResult Updater::check(net::HttpClient& http, bool manual, const std::
     enum Kind { Api, Manifest, Atom } kind;
   };
   static const Probe kRoutes[] = {
-      {std::string("https://v4.gh-proxy.org/") + kVersionUrl, 6000, Probe::Manifest},
-      {std::string("https://v4.gh-proxy.org/") + kApiUrl, 4500, Probe::Api},
-      {std::string("https://gh-proxy.org/") + kVersionUrl, 6000, Probe::Manifest},
       {std::string("https://gh-proxy.org/") + kApiUrl, 4500, Probe::Api},
-      {kVersionUrl, 6000, Probe::Manifest},
+      {std::string("https://gh-proxy.org/") + kVersionUrl, 6000, Probe::Manifest},
+      {std::string("https://v4.gh-proxy.org/") + kVersionUrl, 6000, Probe::Manifest},
+      {std::string("https://v6.gh-proxy.org/") + kVersionUrl, 6000, Probe::Manifest},
+      {std::string("https://cdn.gh-proxy.org/") + kVersionUrl, 6000, Probe::Manifest},
       {kApiUrl, 5000, Probe::Api},
+      {kVersionUrl, 6000, Probe::Manifest},
       {kReleasesAtomUrl, 7000, Probe::Atom},
   };
 
@@ -413,11 +417,55 @@ bool Updater::install(net::HttpClient& http,
     return true;
   }
 
-  std::vector<std::string> ordered_urls;
-  for (const char* proxy : kProxyBases) {
-    for (const auto& asset : release.asset_urls) add_unique(ordered_urls, std::string(proxy) + asset);
+  std::vector<std::string> proxy_urls;
+  for (const auto& asset : release.asset_urls) {
+    for (const char* proxy : kProxyBases) add_unique(proxy_urls, std::string(proxy) + asset);
   }
-  for (const auto& asset : release.asset_urls) add_unique(ordered_urls, asset);
+  std::vector<std::string> direct_urls;
+  for (const auto& asset : release.asset_urls) add_unique(direct_urls, asset);
+
+  if (on_progress) on_progress({"probing", -1, 0.0});
+
+  struct RankedRoute {
+    std::string url;
+    double speed = 0.0;
+  };
+  auto probe_batch = [&](const std::vector<std::string>& urls) {
+    std::vector<RankedRoute> results(urls.size());
+    std::vector<std::thread> workers;
+    workers.reserve(urls.size());
+    for (size_t i = 0; i < urls.size(); ++i) {
+      workers.emplace_back([&, i] {
+        if (cancel_flag.load()) return;
+        int64_t len = -1;
+        double spd = 0.0;
+        if (http.probe_download(urls[i], len, spd, 4500)) {
+          results[i] = {urls[i], spd};
+        }
+      });
+    }
+    for (auto& w : workers) w.join();
+    std::vector<RankedRoute> ok;
+    for (auto& r : results) {
+      if (!r.url.empty() && r.speed > 0.0) ok.push_back(std::move(r));
+    }
+    std::sort(ok.begin(), ok.end(), [](const RankedRoute& a, const RankedRoute& b) {
+      return a.speed > b.speed;
+    });
+    return ok;
+  };
+
+  std::vector<RankedRoute> ranked = probe_batch(proxy_urls);
+  if (cancel_flag.load()) { error = "更新已取消。"; return false; }
+  if (ranked.empty()) {
+    ranked = probe_batch(direct_urls);
+    if (cancel_flag.load()) { error = "更新已取消。"; return false; }
+  }
+
+  std::vector<std::string> ordered_urls;
+  for (const auto& r : ranked) add_unique(ordered_urls, r.url);
+  for (const auto& url : proxy_urls) add_unique(ordered_urls, url);
+  for (const auto& url : direct_urls) add_unique(ordered_urls, url);
 
   std::wstring tmp_path = out_target_path + L"." + std::to_wstring(GetCurrentProcessId()) + L".download";
   std::vector<std::string> errors;

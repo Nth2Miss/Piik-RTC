@@ -14,8 +14,8 @@
 
 ## 检查与一键更新
 
-- 支持自动与手动检查 GitHub Releases：优先走 `https://v4.gh-proxy.org/`，其次 `https://gh-proxy.org/`，两者均不可用时回退官方 GitHub 直连（`version.json`、GitHub API 与 `releases.atom`）。
-- 发现新版本后点击「立即更新」会按上述顺序（`v4.gh-proxy.org` → `gh-proxy.org` → GitHub 直连）下载新版 `Piik-RTC-v<版本>.exe`，校验 SHA-256（来自 GitHub Release `digest` 或清单），校验通过后自动启动新版并接管单实例锁，随后清理旧版可执行文件。
+- 支持自动与手动检查 GitHub Releases：优先走 `https://gh-proxy.org/`、`https://v4.gh-proxy.org/`、`https://v6.gh-proxy.org/`、`https://cdn.gh-proxy.org/` 四条代理线路，全部不可用时回退官方 GitHub 直连（`version.json`、GitHub API 与 `releases.atom`）。
+- 发现新版本后点击「立即更新」会对上述四条代理线路并行测速并优先选择最快的节点下载新版 `Piik-RTC-v<版本>.exe`，代理均不可用时回退 GitHub 直连；校验 SHA-256（来自 GitHub Release `digest` 或清单），校验通过后自动启动新版并接管单实例锁，随后清理旧版可执行文件。
 - 设置环境变量 `PIIK_DISABLE_UPDATE=1` 可跳过启动自动检查。
 
 ## 按需原生运行时（火山 / 声网 / 即构）
