@@ -18,6 +18,20 @@ namespace piik::rtc {
 
 namespace {
 
+std::string runtime_title(const std::string& key, const std::string& fallback) {
+  if (key == "volc") return t("native.runtime.volc.title");
+  if (key == "agora") return t("native.runtime.agora.title");
+  if (key == "zego") return t("native.runtime.zego.title");
+  return fallback;
+}
+
+std::string runtime_size_hint(const std::string& key, const std::string& fallback) {
+  if (key == "volc") return t("native.runtime.volc.size");
+  if (key == "agora") return t("native.runtime.agora.size");
+  if (key == "zego") return t("native.runtime.zego.size");
+  return fallback;
+}
+
 const RuntimeSpec& volc_spec() {
   static const RuntimeSpec s{
       "volc",
@@ -279,9 +293,9 @@ RuntimeStatus NativeRuntime::status(const std::string& provider) {
   if (!spec) return st;
   st.supported = headers_compiled_for(provider);
   st.key = spec->key;
-  st.title = spec->title;
+  st.title = runtime_title(spec->key, spec->title);
   st.version = spec->version;
-  st.size_hint = spec->size_hint;
+  st.size_hint = runtime_size_hint(spec->key, spec->size_hint);
   if (!st.supported) return st;
 
   std::wstring bundled = bundled_directory(*spec);
@@ -309,18 +323,18 @@ bool NativeRuntime::uninstall(const std::string& provider, std::string& error) {
   error.clear();
   const RuntimeSpec* spec = spec_for(provider);
   if (!spec) {
-    error = "不支持的服务商组件。";
+    error = t("native.runtime.unsupported");
     return false;
   }
   if (bundled_directory(*spec).size() > 0) {
-    error = "该组件随客户端内置，无法单独卸载。";
+    error = t("native.runtime.bundled");
     return false;
   }
   std::wstring root = install_root(*spec);
   if (!util::dir_exists(root)) return true;
   util::delete_directory_recursive(root);
   if (util::dir_exists(root)) {
-    error = "卸载" + spec->title + "失败，文件可能正在被占用。";
+    error = t("native.runtime.uninstallBusy", {{"title", runtime_title(spec->key, spec->title)}});
     return false;
   }
   util::log_write("native runtime uninstalled: " + spec->key);
@@ -335,11 +349,11 @@ bool NativeRuntime::install(net::HttpClient& http,
   error.clear();
   const RuntimeSpec* spec = spec_for(provider);
   if (!spec) {
-    error = "不支持的服务商组件。";
+    error = t("native.runtime.unsupported");
     return false;
   }
   if (!headers_compiled_for(provider)) {
-    error = "当前客户端构建未包含 " + spec->title + " 接口支持。";
+    error = t("native.runtime.buildMissingInterface", {{"title", runtime_title(spec->key, spec->title)}});
     return false;
   }
 
@@ -389,7 +403,7 @@ bool NativeRuntime::install(net::HttpClient& http,
       &cancel_flag, dl_err);
   if (!dl_ok) {
     cleanup_temp();
-    error = "下载" + spec->title + "失败：" + dl_err;
+    error = t("native.runtime.downloadFailed", {{"title", runtime_title(spec->key, spec->title)}, {"error", dl_err}});
     return false;
   }
 
@@ -397,7 +411,7 @@ bool NativeRuntime::install(net::HttpClient& http,
   std::string actual_sha = util::sha256_file(zip_path);
   if (actual_sha.empty() || _stricmp(actual_sha.c_str(), spec->sha256.c_str()) != 0) {
     cleanup_temp();
-    error = "下载的" + spec->title + " SHA-256 校验失败，请重试。";
+    error = t("native.runtime.sha256Failed", {{"title", runtime_title(spec->key, spec->title)}});
     return false;
   }
 
@@ -412,7 +426,7 @@ bool NativeRuntime::install(net::HttpClient& http,
 
   if (!extracted) {
     util::delete_directory_recursive(staging);
-    error = "解压" + spec->title + "失败，运行库文件不完整。";
+    error = t("native.runtime.extractFailed", {{"title", runtime_title(spec->key, spec->title)}});
     return false;
   }
 
@@ -427,14 +441,14 @@ bool NativeRuntime::install(net::HttpClient& http,
     util::delete_directory_recursive(target);
     if (util::dir_exists(target)) {
       util::delete_directory_recursive(staging);
-      error = "旧版组件正在被占用，请重启桌面端后重试。";
+      error = t("native.runtime.oldVersionInUse");
       return false;
     }
   }
 
   if (!MoveFileW(staging.c_str(), target.c_str())) {
     util::delete_directory_recursive(staging);
-    error = "安装" + spec->title + "目录失败（错误码 " + std::to_string(GetLastError()) + "）。";
+    error = t("native.runtime.installDirFailed", {{"title", runtime_title(spec->key, spec->title)}, {"code", std::to_string(GetLastError())}});
     return false;
   }
 

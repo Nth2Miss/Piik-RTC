@@ -1,3 +1,4 @@
+import { t } from '../i18n.ts';
 import type { CapturedScreen } from '../capture';
 import { desktopBridge, type CaptureSelection, type DesktopBridge } from '../desktop/bridge.ts';
 import { effectiveBitrate, encoderConfig, type Preferences } from '../preferences.ts';
@@ -63,7 +64,7 @@ export class VolcNativeAdapter implements RtcAdapter {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const confirmation = new Promise<void>((resolve, reject) => {
       this.waiters.set(key,{resolve,reject});
-      timer = setTimeout(() => reject(new Error('火山原生 SDK 确认超时。')),12000);
+      timer = setTimeout(() => reject(new Error(t('rtc.volc.nativeTimeout'))),12000);
     });
     // Register before invoking the SDK: callbacks may arrive before the bridge reply.
     void confirmation.catch(() => {});
@@ -82,7 +83,7 @@ export class VolcNativeAdapter implements RtcAdapter {
         this.receive(event as Record<string, unknown>);
       }
     } catch (error) {
-      if (this.active && revision === this.revision) this.fail(error instanceof Error ? error : new Error('原生媒体事件读取失败。'));
+      if (this.active && revision === this.revision) this.fail(error instanceof Error ? error : new Error(t('rtc.volc.nativeEventsFailed')));
     } finally { this.polling = false; }
   }
   private fail(error: Error) {
@@ -92,13 +93,13 @@ export class VolcNativeAdapter implements RtcAdapter {
   private receive(event: Record<string, unknown>) {
     if (event.type === 'connection') {
       if (event.state === 0) { this.waiters.get('join')?.resolve(); this.events.emit('connection-state-change','CONNECTED'); }
-      else if (event.state === 1) this.fail(new Error(`火山原生连接失败（${number(event.reason)}）。`));
+      else if (event.state === 1) this.fail(new Error(t('rtc.volc.nativeConnFailed', { reason: number(event.reason) })));
       else this.events.emit('connection-state-change','DISCONNECTED');
     } else if (event.type === 'token') this.events.emit('token-privilege-will-expire');
-    else if (event.type === 'error') this.fail(new Error(`火山原生 SDK 错误（${number(event.code)}）。`));
+    else if (event.type === 'error') this.fail(new Error(t('rtc.volc.nativeSdkError', { code: number(event.code) })));
     else if (event.type === 'publish-state') {
       if (event.state === 0) this.waiters.get('publish')?.resolve();
-      else if (number(event.reason) > 1) this.fail(new Error(`火山原生发布失败（${number(event.reason)}）。`));
+      else if (number(event.reason) > 1) this.fail(new Error(t('rtc.volc.nativePublishFailed', { reason: number(event.reason) })));
     } else if (event.type === 'local-stats') {
       this.local = {sendResolutionWidth:number(event.width),sendResolutionHeight:number(event.height),captureFrameRate:number(event.captureFps),sendFrameRate:number(event.sendFps),sendBitrate:number(event.bitrate),sendRttMs:number(event.rtt)};
       this.local.diagnostics = encodingDiagnostics({encoderOutputFps:diagnosticNumber(event.encoderFps)});
@@ -139,7 +140,7 @@ export class VolcNativeAdapter implements RtcAdapter {
   }
   async leave() {
     this.active = false; this.revision++; clearInterval(this.pollTimer);
-    for (const waiter of this.waiters.values()) waiter.reject(new Error('媒体连接已取消。'));
+    for (const waiter of this.waiters.values()) waiter.reject(new Error(t('rtc.mediaConnCancelled')));
     this.waiters.clear();
     this.users.forEach(user => {user.videoTrack?.stop();user.audioTrack?.stop();});
     await desktopBridge?.stopAudio?.().catch(() => {});
@@ -207,7 +208,7 @@ export class VolcNativeAdapter implements RtcAdapter {
     const track: FrameTrack = {
       getPlaybackState: () => view?.getPlaybackState?.() ?? { attached:false, readyState:0, paused:true, frames:0, droppedFrames:0, trackState: closed ? 'ended' : 'live' },
       getMediaStreamTrack() {
-        if (closed) throw new Error('原生视频轨已关闭。');
+        if (closed) throw new Error(t('rtc.volc.nativeVideoClosed'));
         return ensureGenerator();
       },
       play: (container, options) => {
@@ -260,12 +261,12 @@ export class VolcNativeAdapter implements RtcAdapter {
   }
   async publish(tracks: LocalTrack[], preferences?: Preferences, size?: {width:number;height:number}) {
     const selection = selections.get(tracks[0]);
-    if (!selection || !preferences || !size) throw new Error('原生共享来源已失效。');
+    if (!selection || !preferences || !size) throw new Error(t('rtc.volc.nativeInvalidSource'));
     const audio = preferences.audio && selection.audio !== 'none';
     const externalAudio = audio && (selection.audio === 'app' || (selection.audio === 'system' && !!selection.filterPid));
     let audioStarted = false;
     if (externalAudio) {
-      if (!desktopBridge?.startAudio) throw new Error('原生音频组件不可用，本次只能共享画面。');
+      if (!desktopBridge?.startAudio) throw new Error(t('capture.audioCaptureUnavailableVideoOnly'));
       const mode = selection.audio === 'app' ? 'include' : 'exclude';
       const pid = selection.audio === 'app' ? selection.pid : selection.filterPid;
       await desktopBridge.startAudio({ mode, pid: pid ?? null, native: true });
@@ -282,7 +283,7 @@ export class VolcNativeAdapter implements RtcAdapter {
   async renewToken(token: string) { await this.request('token',{token}); }
   async subscribe(user: RtcRemoteUser, kind: MediaKind, signal?: AbortSignal) {
     const streamId = user.streamId, revision = user.publicationRevision;
-    if (!streamId) throw new Error('原生流尚未就绪。');
+    if (!streamId) throw new Error(t('rtc.volc.nativeStreamNotReady'));
     await this.request('subscribe',{streamId,kind,enabled:true});
     if (signal?.aborted || this.users.get(Number(user.uid)) !== user || user.streamId !== streamId || user.publicationRevision !== revision) {
       if (user.streamId === streamId && user.publicationRevision === revision) await this.request('subscribe',{streamId,kind,enabled:false});

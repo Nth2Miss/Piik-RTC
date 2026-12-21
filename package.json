@@ -10,6 +10,7 @@
     "build": "tsc --noEmit && vite build",
     "start": "node server/index.js --production",
     "test": "node --test server/tests/*.test.js",
+    "i18n:gen": "node scripts/gen-i18n.mjs",
     "desktop:dev": "node scripts/desktop-dev.mjs",
     "desktop:native:build": "node scripts/build-native-rtc.mjs",
     "desktop:build": "node scripts/build-desktop.mjs",

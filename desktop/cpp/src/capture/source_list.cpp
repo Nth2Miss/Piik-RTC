@@ -280,7 +280,7 @@ BOOL CALLBACK enum_monitors_proc(HMONITOR monitor, HDC, LPRECT, LPARAM lparam) {
   DesktopSource src;
   src.id = "screen:" + std::to_string(ctx->index);
   src.kind = "screen";
-  src.name = "屏幕 " + std::to_string(ctx->index + 1);
+  src.name = t("capture.displayN", {{"index", std::to_string(ctx->index + 1)}});
   src.screen_index = ctx->index;
   src.bounds = mi.rcMonitor;
   capture_monitor_thumb(mi.rcMonitor, src.thumb_bgra, src.thumb_w, src.thumb_h);

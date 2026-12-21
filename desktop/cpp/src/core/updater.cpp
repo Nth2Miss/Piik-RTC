@@ -398,7 +398,7 @@ UpdateCheckResult Updater::check(net::HttpClient& http, bool manual, const std::
   ReleaseInfo announced;
   std::string last_err;
   bool found_proxy_manifest = race_manifest_proxies(http, kVersionUrl, false, announced, last_err, cancel_flag);
-  if (cancel_flag.load()) { res.state = "error"; res.error = "已取消检查更新。"; return res; }
+  if (cancel_flag.load()) { res.state = "error"; res.error = t("updater.checkCanceled"); return res; }
 
   if (!found_proxy_manifest) {
     struct Probe {
@@ -413,7 +413,7 @@ UpdateCheckResult Updater::check(net::HttpClient& http, bool manual, const std::
         {kReleasesAtomUrl, 7000, Probe::Atom},
     };
     for (const auto& r : kFallbackRoutes) {
-      if (cancel_flag.load()) { res.state = "error"; res.error = "已取消检查更新。"; return res; }
+      if (cancel_flag.load()) { res.state = "error"; res.error = t("updater.checkCanceled"); return res; }
       auto resp = http.get_external(r.url, r.timeout_ms);
       if (!resp.ok()) {
         if (!resp.error.empty()) last_err = resp.error;
@@ -435,13 +435,13 @@ UpdateCheckResult Updater::check(net::HttpClient& http, bool manual, const std::
         ok = parse_manifest_json(resp.body, announced, false);
       }
       if (ok && !announced.version.empty()) break;
-      last_err = "发布元数据解析失败";
+      last_err = t("updater.parseMetadataFailed");
     }
   }
 
   if (announced.version.empty()) {
     res.state = "error";
-    res.error = last_err.empty() ? "检查更新失败，请检查网络后重试。" : last_err;
+    res.error = last_err.empty() ? t("updater.checkNetworkRetry") : last_err;
     return res;
   }
 
@@ -458,7 +458,7 @@ UpdateCheckResult Updater::check(net::HttpClient& http, bool manual, const std::
     verified = std::move(announced);
   } else if (!find_verified_release(http, announced, verified, cancel_flag)) {
     res.state = "error";
-    res.error = "无法获取更新文件的 SHA-256 校验信息，请稍后重试或到 GitHub Releases 手动下载。";
+    res.error = t("updater.missingShaInfo");
     return res;
   }
 
@@ -478,7 +478,7 @@ bool Updater::install(net::HttpClient& http,
                       std::string& error) {
   error.clear();
   if (release.version.empty() || release.trusted_sha256s.empty() || release.asset_urls.empty()) {
-    error = "缺少更新校验信息，请重新检查更新。";
+    error = t("updater.missingVerifyInfo");
     return false;
   }
 
@@ -562,10 +562,10 @@ bool Updater::install(net::HttpClient& http,
   };
 
   std::vector<RankedRoute> ranked = probe_batch(proxy_urls);
-  if (cancel_flag.load()) { error = "更新已取消。"; return false; }
+  if (cancel_flag.load()) { error = t("updater.updateCanceled"); return false; }
   if (ranked.empty()) {
     ranked = probe_batch(direct_urls);
-    if (cancel_flag.load()) { error = "更新已取消。"; return false; }
+    if (cancel_flag.load()) { error = t("updater.updateCanceled"); return false; }
   }
 
   std::vector<std::string> ordered_urls;
@@ -578,7 +578,7 @@ bool Updater::install(net::HttpClient& http,
   for (const auto& url : ordered_urls) {
     if (cancel_flag.load()) {
       DeleteFileW(tmp_path.c_str());
-      error = "更新已取消。";
+      error = t("updater.updateCanceled");
       return false;
     }
     DeleteFileW(tmp_path.c_str());
@@ -599,13 +599,13 @@ bool Updater::install(net::HttpClient& http,
     if (on_progress) on_progress({"verifying", 99, 0.0});
     if (!matches_release(tmp_path, release)) {
       DeleteFileW(tmp_path.c_str());
-      errors.push_back("SHA-256 校验失败");
+      errors.push_back(t("updater.sha256Mismatch"));
       continue;
     }
 
     if (!MoveFileExW(tmp_path.c_str(), out_target_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
       DeleteFileW(tmp_path.c_str());
-      errors.push_back("写入目标程序失败（错误码 " + std::to_string(GetLastError()) + "）");
+      errors.push_back(t("updater.writeFailed", {{"code", std::to_string(GetLastError())}}));
       continue;
     }
 
@@ -615,7 +615,7 @@ bool Updater::install(net::HttpClient& http,
   }
 
   DeleteFileW(tmp_path.c_str());
-  error = errors.empty() ? "没有可用的下载线路。" : errors.front();
+  error = errors.empty() ? t("updater.noRoutes") : errors.front();
   return false;
 }
 
@@ -623,14 +623,14 @@ bool Updater::handoff_and_launch(const std::wstring& target_exe, std::string& er
   error.clear();
   std::wstring current = util::exe_path();
   if (current.empty() || same_path(current, target_exe)) {
-    error = "更新文件已下载，但目标文件名与当前程序相同，请手动替换。";
+    error = t("updater.sameFilename");
     return false;
   }
   DWORD pid = GetCurrentProcessId();
   std::wstring args = L"--restart-after=" + std::to_wstring(pid) + L" --delete-old=\"" + current + L"\"";
   if (launch_direct_child(target_exe, args)) return true;
   if (launch_powershell_fallback(current, target_exe, pid)) return true;
-  error = "无法启动新版本客户端，请手动运行目录中的新版本。";
+  error = t("updater.handoffFailed");
   return false;
 }
 

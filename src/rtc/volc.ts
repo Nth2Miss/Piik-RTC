@@ -1,3 +1,4 @@
+import { t } from '../i18n.ts';
 import type { IRTCEngine, LocalVideoStats as VolcLocalVideoStats, RemoteVideoStats as VolcRemoteVideoStats } from '@volcengine/rtc';
 import { encoderConfig, effectiveBitrate, videoContentHint, type Preferences } from '../preferences.ts';
 import { browserVideoTrack, StatsCache } from './browser.ts';
@@ -31,7 +32,7 @@ export class VolcRtcAdapter implements RtcAdapter {
   constructor(events: RtcEventSink, loadSdk = () => import('@volcengine/rtc')) { this.events = events; this.loadSdk = loadSdk; }
   get remoteUsers(): RtcRemoteUser[] { return [...this.remotes.values()]; }
   private context(): { engine:IRTCEngine; sdk:VolcModule } {
-    if (!this.engine || !this.sdk) throw new Error('火山媒体组件尚未连接。');
+    if (!this.engine || !this.sdk) throw new Error(t('rtc.volc.webNotConnected'));
     return { engine:this.engine, sdk:this.sdk };
   }
   private remote(uid: number): RtcRemoteUser {
@@ -44,7 +45,7 @@ export class VolcRtcAdapter implements RtcAdapter {
     this.uid = uid;
     this.events.emit('connection-state-change', 'CONNECTING');
     const mod = await this.loadSdk(), rtc = mod.default;
-    if (revision !== this.revision) throw new Error('媒体连接已取消。');
+    if (revision !== this.revision) throw new Error(t('rtc.mediaConnCancelled'));
     this.sdk = mod;
     // The Web SDK gates remote stats callbacks behind this global switch; enable
     // it so onRemoteStreamStats carries screen video and audio statistics.
@@ -134,7 +135,7 @@ export class VolcRtcAdapter implements RtcAdapter {
       }
       throw error;
     }
-    if (this.engine !== engine) throw new Error('媒体连接已取消。');
+    if (this.engine !== engine) throw new Error(t('rtc.mediaConnCancelled'));
     this.roomReady = true;
     this.events.emit('connection-state-change', 'CONNECTED');
     return uid;
@@ -153,7 +154,7 @@ export class VolcRtcAdapter implements RtcAdapter {
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           await Promise.race([engine.leaveRoom(true), new Promise<never>((_resolve, reject) => {
-            timer = setTimeout(() => reject(new Error('等待退出媒体房间确认超时。')), 8000);
+            timer = setTimeout(() => reject(new Error(t('rtc.volc.leaveTimeout'))), 8000);
           })]);
         } finally { clearTimeout(timer); sdk.default.destroyEngine(engine); }
       }
@@ -184,14 +185,14 @@ export class VolcRtcAdapter implements RtcAdapter {
       // type destroys the SDK wrapper and stops its underlying native track.
       await engine.unpublishScreen(sdk.MediaType.AUDIO_AND_VIDEO);
       if (!current()) return;
-      if (video.readyState !== 'live') throw new Error('共享视频轨已结束。');
+      if (video.readyState !== 'live') throw new Error(t('rtc.volc.videoTrackEnded'));
       this.localScreen = undefined; this.cache.delete('volc:local');
       await engine.publishScreen(mediaType);
       if (current()) publication.watch?.finish('republished', Date.now());
     }).catch(() => {
       if (!current()) return;
       publication.watch?.finish('failed', Date.now());
-      this.events.emit('screen-publish-error', '首次共享恢复失败，已停止共享。');
+      this.events.emit('screen-publish-error', t('rtc.volc.initialRecoveryFailed'));
     });
   }
   private async releaseScreen(engine: IRTCEngine, sdk: VolcModule) {
@@ -214,7 +215,7 @@ export class VolcRtcAdapter implements RtcAdapter {
     const revision = this.revision;
     const raw = tracks.map(track => track.getMediaStreamTrack());
     const video = raw.find(track => track.kind === 'video');
-    if (!video) throw new Error('共享画面缺少视频轨，请重新选择。');
+    if (!video) throw new Error(t('rtc.volc.missingVideoTrack'));
     // Use the actual captured size so a transient low getSettings() value does
     // not override the selected resolution on the first share.
     const config = preferences ? encoderConfig(preferences, size ?? video.getSettings()) : undefined;
@@ -226,7 +227,7 @@ export class VolcRtcAdapter implements RtcAdapter {
     const audio = raw.find(track => track.kind === 'audio');
     return this.screenTask(async () => {
       const check = () => {
-        if (this.engine !== engine || this.revision !== revision) throw new Error('共享发布已取消。');
+        if (this.engine !== engine || this.revision !== revision) throw new Error(t('rtc.volc.publishCancelled'));
       };
       check();
       this.cancelStartup();
@@ -292,7 +293,7 @@ export class VolcRtcAdapter implements RtcAdapter {
     // The SDK reads engine._room.remoteStreams without a null check in
     // subscribeStream/subscribeScreen; calling it before joinRoom resolves or
     // after leaveRoom would throw "Cannot read properties of undefined".
-    if (!this.roomReady) throw new Error('媒体连接尚未就绪，请稍后重试。');
+    if (!this.roomReady) throw new Error(t('rtc.mediaNotReadyLater'));
     const publicationRevision = user.publicationRevision;
     const mediaType = kind === 'audio' ? sdk.MediaType.AUDIO : sdk.MediaType.VIDEO;
     await this.subscriptions.run(user, signal, () => user.streamIndex === 0 ? engine.subscribeStream(String(user.uid), mediaType) : engine.subscribeScreen(String(user.uid), mediaType), () => {
@@ -362,7 +363,7 @@ export class VolcRtcAdapter implements RtcAdapter {
     const stats = this.localStats();
     if (!stats) {
       if (this.startupWatch) return {startupRecovery:this.startupWatch.snapshot()};
-      throw new Error('暂未获取到统计信息。');
+      throw new Error(t('rtc.statsUnavailable'));
     }
     return {
       startupRecovery:this.startupWatch?.snapshot(),

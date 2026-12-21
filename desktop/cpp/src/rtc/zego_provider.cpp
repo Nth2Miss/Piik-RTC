@@ -131,7 +131,7 @@ struct ZegoImpl final : public IZegoEventHandler, public IZegoCustomVideoRenderH
     } else if (reason == ZEGO_ROOM_STATE_CHANGED_REASON_LOGIN_FAILED || reason == ZEGO_ROOM_STATE_CHANGED_REASON_RECONNECT_FAILED) {
       if (callbacks.on_connection) callbacks.on_connection("FAILED");
       if (callbacks.on_error && errorCode != 0) {
-        callbacks.on_error("即构房间连接失败（" + std::to_string(errorCode) + "）。");
+        callbacks.on_error(t("rtc.zego.joinError", {{"code", std::to_string(errorCode)}}));
       }
     } else {
       if (callbacks.on_connection) callbacks.on_connection("DISCONNECTED");
@@ -165,12 +165,14 @@ struct ZegoImpl final : public IZegoEventHandler, public IZegoCustomVideoRenderH
   void onPublisherStateUpdate(const std::string&, ZegoPublisherState, int errorCode, const std::string&) override {
     if (errorCode != 0) {
       util::log_write("zego publish error: " + std::to_string(errorCode));
-      if (callbacks.on_error) callbacks.on_error("即构推流异常（" + std::to_string(errorCode) + "）。");
+      if (callbacks.on_error) callbacks.on_error(t("rtc.zego.publishError", {{"code", std::to_string(errorCode)}}));
     }
   }
 
   void onPublisherQualityUpdate(const std::string&, const ZegoPublishStreamQuality& q) override {
-    std::string enc_desc = q.isHardwareEncode ? "BGRA 内存（即构硬件编码加速）" : "BGRA 内存（即构软件编码）";
+    std::string enc_desc = q.isHardwareEncode
+                               ? t("rtc.zego.bgHw")
+                               : t("rtc.zego.bgSw");
     int w = 0, h = 0;
     {
       std::lock_guard<std::mutex> lk(state_gate);
@@ -302,14 +304,14 @@ bool ZegoProvider::ensure_dll_loaded(std::string& error) {
   static bool loaded = false;
   std::wstring dir = NativeRuntime::resolve_directory("zego");
   if (dir.empty()) {
-    error = "未找到即构原生组件（ZegoExpressEngine.dll），请先安装原生组件。";
+    error = t("rtc.zego.missingDll");
     return false;
   }
   SetDllDirectoryW(dir.c_str());
   if (loaded) return true;
   HMODULE mod = LoadLibraryExW((dir + L"\\ZegoExpressEngine.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
   if (!mod) {
-    error = "加载即构 SDK（ZegoExpressEngine.dll）失败，错误码：" + std::to_string(GetLastError());
+    error = t("rtc.zego.loadFailed", {{"code", std::to_string(GetLastError())}});
     return false;
   }
   loaded = true;
@@ -346,7 +348,7 @@ bool ZegoProvider::join(const std::string& app_id,
 
   impl->engine = ZegoExpressSDK::createEngine(profile, impl);
   if (!impl->engine) {
-    error = "创建即构 RTC 引擎失败。";
+    error = t("rtc.zego.createEngineFailed");
     return false;
   }
 
@@ -415,14 +417,14 @@ void ZegoProvider::leave() {
     }
   }
   pcm_chunker_.reset();
-  encoder_path_ = "未启动";
+  encoder_path_.clear();
 }
 
 bool ZegoProvider::start_video(int width, int height, int fps, int max_bitrate_kbps, const std::string& optimization, std::string& error) {
   std::lock_guard<std::mutex> lock(gate_);
   auto* holder = static_cast<ZegoHolder*>(impl_holder_);
   auto impl = holder ? holder->impl : nullptr;
-  if (!impl || !impl->engine) { error = "即构引擎未连接。"; return false; }
+  if (!impl || !impl->engine) { error = t("rtc.zego.notConnected"); return false; }
 
   int capped_w = std::min(width, 1920);
   int capped_h = std::min(height, 1080);
@@ -446,7 +448,7 @@ bool ZegoProvider::start_video(int width, int height, int fps, int max_bitrate_k
     std::lock_guard<std::mutex> lk(impl->state_gate);
     impl->pub_width = capped_w;
     impl->pub_height = capped_h;
-    encoder_path_ = "BGRA 内存（尝试即构硬编）";
+    encoder_path_ = t("rtc.zego.bgHwReq");
   }
 
   impl->engine->enableCamera(true);
@@ -470,7 +472,7 @@ void ZegoProvider::stop_video() {
       impl->engine->stopPublishingStream();
     }
   }
-  encoder_path_ = "未启动";
+  encoder_path_.clear();
 }
 
 bool ZegoProvider::start_audio() {
@@ -613,9 +615,14 @@ void ZegoProvider::renew_token(const std::string& token) {
 std::string ZegoProvider::encoder_path() const {
   auto* holder = static_cast<ZegoHolder*>(impl_holder_);
   auto impl = holder ? holder->impl : nullptr;
-  if (!impl) return encoder_path_;
-  std::lock_guard<std::mutex> lk(impl->state_gate);
-  return encoder_path_;
+  std::string path;
+  if (!impl) {
+    path = encoder_path_;
+  } else {
+    std::lock_guard<std::mutex> lk(impl->state_gate);
+    path = encoder_path_;
+  }
+  return path.empty() ? t("rtc.encoderNotStarted") : path;
 }
 
 std::string ZegoProvider::sdk_version() const {
@@ -629,10 +636,10 @@ std::string ZegoProvider::sdk_version() const {
 
 ZegoProvider::ZegoProvider() = default;
 ZegoProvider::~ZegoProvider() = default;
-bool ZegoProvider::ensure_dll_loaded(std::string& error) { error = "构建时未找到即构 SDK。"; return false; }
-bool ZegoProvider::join(const std::string&, const std::string&, const std::string&, uint32_t, ID3D11Device*, ID3D11DeviceContext*, const RtcCallbacks&, std::string& error) { error = "构建时未找到即构 SDK。"; return false; }
+bool ZegoProvider::ensure_dll_loaded(std::string& error) { error = t("rtc.zego.noSdk"); return false; }
+bool ZegoProvider::join(const std::string&, const std::string&, const std::string&, uint32_t, ID3D11Device*, ID3D11DeviceContext*, const RtcCallbacks&, std::string& error) { error = t("rtc.zego.noSdk"); return false; }
 void ZegoProvider::leave() {}
-bool ZegoProvider::start_video(int, int, int, int, const std::string&, std::string& error) { error = "构建时未找到即构 SDK。"; return false; }
+bool ZegoProvider::start_video(int, int, int, int, const std::string&, std::string& error) { error = t("rtc.zego.noSdk"); return false; }
 void ZegoProvider::stop_video() {}
 bool ZegoProvider::start_audio() { return false; }
 void ZegoProvider::stop_audio() {}
@@ -644,7 +651,7 @@ bool ZegoProvider::subscribe_audio(const std::string&, bool) { return false; }
 void ZegoProvider::request_key_frame(const std::string&) {}
 void ZegoProvider::set_playback_volume(int) {}
 void ZegoProvider::renew_token(const std::string&) {}
-std::string ZegoProvider::encoder_path() const { return "未集成"; }
+std::string ZegoProvider::encoder_path() const { return t("rtc.encoderNotIntegrated"); }
 std::string ZegoProvider::sdk_version() const { return "unavailable"; }
 
 #endif

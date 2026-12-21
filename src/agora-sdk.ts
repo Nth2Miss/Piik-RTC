@@ -1,4 +1,5 @@
 import type { IAgoraRTC } from 'agora-rtc-sdk-ng';
+import { t } from './i18n.ts';
 
 let sdk: IAgoraRTC | undefined;
 let pending: Promise<IAgoraRTC> | undefined;
@@ -9,6 +10,6 @@ export function loadAgoraSdk(): Promise<IAgoraRTC> {
   }).catch(error => { pending = undefined; throw error; });
 }
 export function getAgoraSdk(): IAgoraRTC {
-  if (!sdk) throw new Error('媒体组件尚未初始化，请重新进入房间。');
+  if (!sdk) throw new Error(t('rtc.sdkNotInitializedRejoin'));
   return sdk;
 }

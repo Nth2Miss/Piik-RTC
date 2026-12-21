@@ -1,3 +1,4 @@
+import { t } from '../i18n.ts';
 import { desktopBridge, type DesktopAudioFormat } from './bridge.ts';
 
 const WORKLET_SOURCE = String.raw`
@@ -133,12 +134,12 @@ function pcmToFloat32(chunk: Uint8Array, format: DesktopAudioFormat): Float32Arr
     for (let index = 0; index < count; index++) samples[index] = view.getInt16(index * 2, true) / 32768;
     return samples;
   }
-  throw new Error(`不支持的音频格式：${format.encoding}`);
+  throw new Error(t('capture.unsupportedAudioFormat', { encoding: format.encoding }));
 }
 
 export async function startProcessAudio(options: ProcessAudioOptions): Promise<ProcessAudio> {
   const bridge = desktopBridge;
-  if (!bridge) throw new Error('桌面音频采集不可用。');
+  if (!bridge) throw new Error(t('capture.audioComponentUnavailable'));
 
   let context: AudioContext | undefined;
   let node: AudioWorkletNode | undefined;
@@ -180,7 +181,7 @@ export async function startProcessAudio(options: ProcessAudioOptions): Promise<P
   }
   if (!started.ok) {
     await stop();
-    throw new Error(started.message || '无法开始音频采集。');
+    throw new Error(started.message || t('capture.startAudioFailed'));
   }
 
   const format: DesktopAudioFormat = {
@@ -218,7 +219,7 @@ export async function startProcessAudio(options: ProcessAudioOptions): Promise<P
     };
     await context.resume();
     track = destination.stream.getAudioTracks()[0];
-    if (!track) throw new Error('无法创建音频轨道。');
+    if (!track) throw new Error(t('capture.audioTrackFailed'));
 
     sink = data => {
       leftover = leftover.length ? new Uint8Array([...leftover, ...data]) : data;

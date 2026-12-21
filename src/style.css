@@ -225,3 +225,7 @@
 .sw-native-settings { margin-top:18px; padding-top:16px; border-top:1px solid var(--line); }
 .sw-native-settings .sw-native-badge { margin-left:6px; }
 .sw-native-settings .lr-btn { justify-self:start; }
+.lr-sharing-limits > .lr-door-group { align-content:start; }
+.lr-sharing-panel input[type="range"] { --range-fill:0%; }
+.lr-sharing-limits .lr-slider { min-height:40px; }
+.lr-sharing-limits .lr-slider output { min-width:11ch; white-space:nowrap; }

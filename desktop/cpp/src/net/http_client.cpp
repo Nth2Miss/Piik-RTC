@@ -94,7 +94,7 @@ static std::string extract_cookie(HINTERNET req, const std::string& name) {
 HttpResponse HttpClient::request(const std::string& method, const std::string& path, const std::string& json_body, int timeout_ms) {
   HttpResponse resp;
   if (!session_) {
-    resp.error = "无法初始化网络组件。";
+    resp.error = t("net.initFailed");
     return resp;
   }
 
@@ -110,7 +110,7 @@ HttpResponse HttpClient::request(const std::string& method, const std::string& p
   }
 
   if (origin_copy.empty()) {
-    resp.error = "尚未设置服务器地址。";
+    resp.error = t("net.serverNotSet");
     return resp;
   }
 
@@ -118,14 +118,14 @@ HttpResponse HttpClient::request(const std::string& method, const std::string& p
   std::string host, dummy;
   int port = 80;
   if (!util::parse_url(origin_copy, https, host, port, dummy)) {
-    resp.error = "服务器地址格式无效。";
+    resp.error = t("net.invalidServerUrl");
     return resp;
   }
 
   std::wstring whost = util::to_wide(host);
   HINTERNET conn = WinHttpConnect(static_cast<HINTERNET>(session_.get()), whost.c_str(), static_cast<INTERNET_PORT>(port), 0);
   if (!conn) {
-    resp.error = "无法连接服务器（错误码 " + std::to_string(GetLastError()) + "）。";
+    resp.error = t("net.connectErrorCode", {{"code", std::to_string(GetLastError())}});
     return resp;
   }
 
@@ -135,7 +135,7 @@ HttpResponse HttpClient::request(const std::string& method, const std::string& p
   HINTERNET req = WinHttpOpenRequest(conn, wmethod.c_str(), wpath.c_str(), nullptr,
                                      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
   if (!req) {
-    resp.error = "创建网络请求失败（错误码 " + std::to_string(GetLastError()) + "）。";
+    resp.error = t("net.createRequestFailed", {{"code", std::to_string(GetLastError())}});
     WinHttpCloseHandle(conn);
     return resp;
   }
@@ -165,8 +165,8 @@ HttpResponse HttpClient::request(const std::string& method, const std::string& p
   if (!ok) {
     DWORD err = GetLastError();
     resp.error = err == ERROR_WINHTTP_TIMEOUT
-                     ? "请求超时，请检查网络或稍后重试。"
-                     : "无法连接服务器（网络错误 " + std::to_string(err) + "）。";
+                     ? t("net.requestTimedOutDetail")
+                     : t("net.connectNetworkError", {{"code", std::to_string(err)}});
     WinHttpCloseHandle(req);
     WinHttpCloseHandle(conn);
     return resp;
@@ -208,9 +208,9 @@ HttpResponse HttpClient::request(const std::string& method, const std::string& p
     if (j.is_object() && j.has("error") && j["error"].is_string()) {
       resp.error = j["error"].as_string();
     } else if (resp.auth_required) {
-      resp.error = "服务器需要身份验证。";
+      resp.error = t("net.authRequired");
     } else {
-      resp.error = "请求失败（HTTP " + std::to_string(resp.status) + "）。";
+      resp.error = t("net.httpFailedStatus", {{"status", std::to_string(resp.status)}});
     }
   }
 
@@ -226,21 +226,21 @@ HttpResponse HttpClient::get_external(const std::string& url, int timeout_ms) {
 HttpResponse HttpClient::get_url(const std::shared_ptr<void>& session, const std::string& url, int timeout_ms) {
   HttpResponse resp;
   if (!session) {
-    resp.error = "网络未初始化。";
+    resp.error = t("net.uninitialized");
     return resp;
   }
   bool https = true;
   std::string host, path;
   int port = 443;
   if (!util::parse_url(url, https, host, port, path)) {
-    resp.error = "URL 无效。";
+    resp.error = t("net.invalidUrl");
     return resp;
   }
   HINTERNET conn = WinHttpConnect(static_cast<HINTERNET>(session.get()), util::to_wide(host).c_str(), static_cast<INTERNET_PORT>(port), 0);
-  if (!conn) { resp.error = "连接失败。"; return resp; }
+  if (!conn) { resp.error = t("net.connectFailed"); return resp; }
   HINTERNET req = WinHttpOpenRequest(conn, L"GET", util::to_wide(path).c_str(), nullptr,
                                      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
-  if (!req) { WinHttpCloseHandle(conn); resp.error = "请求创建失败。"; return resp; }
+  if (!req) { WinHttpCloseHandle(conn); resp.error = t("net.createReqFailed"); return resp; }
   WinHttpSetTimeouts(req, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
   DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
   WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
@@ -276,8 +276,8 @@ HttpResponse HttpClient::get_url(const std::shared_ptr<void>& session, const std
   } else {
     DWORD err = GetLastError();
     resp.error = err == ERROR_WINHTTP_TIMEOUT
-                     ? "请求超时"
-                     : ("网络请求失败（错误码 " + std::to_string(err) + "）");
+                     ? t("net.requestTimedOut")
+                     : t("net.requestFailedCode", {{"code", std::to_string(err)}});
   }
   WinHttpCloseHandle(req);
   WinHttpCloseHandle(conn);
@@ -381,22 +381,22 @@ bool HttpClient::download_file(const std::string& url,
                                const std::atomic<bool>* cancel_flag,
                                std::string& error) {
   error.clear();
-  if (!session_) { error = "网络未初始化。"; return false; }
+  if (!session_) { error = t("net.uninitialized"); return false; }
   bool https = true;
   std::string host, path;
   int port = 443;
   if (!util::parse_url(url, https, host, port, path)) {
-    error = "下载地址无效。";
+    error = t("net.invalidDownloadUrl");
     return false;
   }
 
   HINTERNET conn = WinHttpConnect(static_cast<HINTERNET>(session_.get()), util::to_wide(host).c_str(), static_cast<INTERNET_PORT>(port), 0);
-  if (!conn) { error = "无法连接下载服务器。"; return false; }
+  if (!conn) { error = t("net.downloadConnectFailed"); return false; }
   HINTERNET req = WinHttpOpenRequest(conn, L"GET", util::to_wide(path).c_str(), nullptr,
                                      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
   if (!req) {
     WinHttpCloseHandle(conn);
-    error = "创建下载请求失败。";
+    error = t("net.downloadCreateReqFailed");
     return false;
   }
 
@@ -423,7 +423,7 @@ bool HttpClient::download_file(const std::string& url,
 
       HANDLE file = CreateFileW(dest_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
       if (file == INVALID_HANDLE_VALUE) {
-        error = "无法写入本地文件（错误码 " + std::to_string(GetLastError()) + "）。";
+        error = t("net.localWriteFailed", {{"code", std::to_string(GetLastError())}});
       } else {
         auto started = std::chrono::steady_clock::now();
         auto last_report = started;
@@ -432,13 +432,13 @@ bool HttpClient::download_file(const std::string& url,
         bool write_ok = true;
         while (true) {
           if (cancel_flag && cancel_flag->load()) {
-            error = "下载已取消。";
+            error = t("net.downloadCanceled");
             write_ok = false;
             break;
           }
           DWORD avail = 0;
           if (!WinHttpQueryDataAvailable(req, &avail)) {
-            error = "网络读取中断（错误码 " + std::to_string(GetLastError()) + "）。";
+            error = t("net.networkReadInterrupted", {{"code", std::to_string(GetLastError())}});
             write_ok = false;
             break;
           }
@@ -447,14 +447,14 @@ bool HttpClient::download_file(const std::string& url,
             DWORD want = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
             DWORD read = 0;
             if (!WinHttpReadData(req, buf.data(), want, &read)) {
-              error = "下载读取失败（错误码 " + std::to_string(GetLastError()) + "）。";
+              error = t("net.downloadReadFailed", {{"code", std::to_string(GetLastError())}});
               write_ok = false;
               break;
             }
             if (read == 0) { avail = 0; break; }
             DWORD written = 0;
             if (!WriteFile(file, buf.data(), read, &written, nullptr) || written != read) {
-              error = "磁盘写入失败。";
+              error = t("net.diskWriteFailed");
               write_ok = false;
               break;
             }
@@ -472,9 +472,9 @@ bool HttpClient::download_file(const std::string& url,
         CloseHandle(file);
         if (write_ok) {
           if (total > 0 && received != total) {
-            error = "下载文件不完整。";
+            error = t("net.downloadIncomplete");
           } else if (received == 0) {
-            error = "下载内容为空。";
+            error = t("net.downloadEmpty");
           } else {
             double sec = std::max(0.001, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
             if (on_progress) on_progress(received, total > 0 ? total : received, static_cast<double>(received) / sec);
@@ -486,7 +486,7 @@ bool HttpClient::download_file(const std::string& url,
     }
   } else {
     DWORD err = GetLastError();
-    error = err == ERROR_WINHTTP_TIMEOUT ? "下载超时" : ("网络错误 " + std::to_string(err));
+    error = err == ERROR_WINHTTP_TIMEOUT ? t("net.downloadTimedOut") : t("net.networkErrorCode", {{"code", std::to_string(err)}});
   }
   WinHttpCloseHandle(req);
   WinHttpCloseHandle(conn);

@@ -1,3 +1,4 @@
+import { t } from '../i18n.ts';
 import type { ZegoExpressEngine } from 'zego-express-engine-webrtc';
 import { encoderConfig, effectiveBitrate, videoOptimization, ZEGO_MAX_BITRATE, type Preferences } from '../preferences.ts';
 import { browserAudioTrack, browserVideoTrack, StatsCache } from './browser.ts';
@@ -40,7 +41,7 @@ export class ZegoRtcAdapter implements RtcAdapter {
     });
   }
   private requireEngine(): ZegoExpressEngine {
-    if (!this.engine) throw new Error('即构媒体组件尚未连接。');
+    if (!this.engine) throw new Error(t('rtc.zego.webNotConnected'));
     return this.engine;
   }
   private remote(uid: number): RtcRemoteUser {
@@ -53,7 +54,7 @@ export class ZegoRtcAdapter implements RtcAdapter {
     this.room = room; this.uid = uid;
     this.events.emit('connection-state-change', 'CONNECTING');
     const { ZegoExpressEngine } = await this.loadSdk();
-    if (revision !== this.revision) throw new Error('媒体连接已取消。');
+    if (revision !== this.revision) throw new Error(t('rtc.mediaConnCancelled'));
     const engine = this.engine = new ZegoExpressEngine(Number(appId), '');
     engine.on('roomStateChanged', (_room, reason) => {
       if (this.engine !== engine) return;
@@ -72,8 +73,8 @@ export class ZegoRtcAdapter implements RtcAdapter {
     });
     engine.on('tokenWillExpire', () => { if (this.engine === engine) this.events.emit('token-privilege-will-expire'); });
     const ok = await engine.loginRoom(room, token, { userID:String(uid), userName:String(uid) }, { userUpdate:true });
-    if (this.engine !== engine) throw new Error('媒体连接已取消。');
-    if (!ok) throw new Error('即构房间连接失败。');
+    if (this.engine !== engine) throw new Error(t('rtc.mediaConnCancelled'));
+    if (!ok) throw new Error(t('rtc.zego.webJoinFailed'));
     this.events.emit('connection-state-change', 'CONNECTED');
     return uid;
   }
@@ -111,7 +112,7 @@ export class ZegoRtcAdapter implements RtcAdapter {
         });
       } catch { /* older Zego SDKs apply the config after publishing */ }
     }
-    if (!engine.startPublishingStream(`${this.room}_${this.uid}`, stream)) { engine.destroyStream(stream); this.local = undefined; throw new Error('即构推流失败。'); }
+    if (!engine.startPublishingStream(`${this.room}_${this.uid}`, stream)) { engine.destroyStream(stream); this.local = undefined; throw new Error(t('rtc.zego.webPublishFailed')); }
   }
   async unpublish(_tracks: LocalTrack[]) {
     if (!this.engine) return;
@@ -121,7 +122,7 @@ export class ZegoRtcAdapter implements RtcAdapter {
   }
   async subscribe(user: RtcRemoteUser, kind: MediaKind, signal?: AbortSignal) {
     const engine = this.requireEngine(), streamId = user.streamId;
-    if (!streamId) throw new Error('共享流尚未准备好，请稍后重试。');
+    if (!streamId) throw new Error(t('rtc.zego.streamNotReady'));
     await this.subscriptions.run(user, signal, () => user.stream ? Promise.resolve(user.stream) : engine.startPlayingStream(streamId), stream => {
       user.stream = stream;
       const track = kind === 'video' ? stream.getVideoTracks()[0] : stream.getAudioTracks()[0];
@@ -137,7 +138,7 @@ export class ZegoRtcAdapter implements RtcAdapter {
     user.stream = undefined; user.videoTrack = undefined; user.audioTrack = undefined; this.events.emit('billing-change');
   }
   async renewToken(token: string) {
-    if (!this.requireEngine().renewToken(token, this.room)) throw new Error('即构 Token 续期失败。');
+    if (!this.requireEngine().renewToken(token, this.room)) throw new Error(t('rtc.zego.tokenRenewFailed'));
   }
   private publishStats(): ZegoPublishStats | null | undefined {
     if (!this.engine) return undefined;
@@ -165,7 +166,7 @@ export class ZegoRtcAdapter implements RtcAdapter {
   }
   getLocalVideoStats() {
     const stats = this.publishStats()?.video;
-    if (!stats) throw new Error('暂未获取到统计信息。');
+    if (!stats) throw new Error(t('rtc.statsUnavailable'));
     return {
       observation:statisticsObservation('zego.getPublishingStreamQuality','poll',this.cache.observedAt('zego:publish') ?? Date.now()),
       diagnostics:encodingDiagnostics({hardwareAccelerated:diagnosticBoolean(stats.isHardwareEncode),encoderOutputFps:diagnosticNumber(stats.videoTransferFPS),

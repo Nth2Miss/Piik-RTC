@@ -611,10 +611,11 @@ void Renderer::draw_line(float x1, float y1, float x2, float y2, const D2D1_COLO
   d2d_ctx_->DrawLine(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2), brush_.Get(), width);
 }
 
-IDWriteTextFormat* Renderer::get_format(float size, DWRITE_FONT_WEIGHT weight, TextAlign align, bool wrap, bool mono) {
+IDWriteTextFormat* Renderer::get_format(float size, DWRITE_FONT_WEIGHT weight, TextAlign align, bool wrap, bool mono, bool top_align) {
   uint64_t key = (static_cast<uint64_t>(std::lround(size * 10.0f)) << 32) ^
                  (static_cast<uint64_t>(weight) << 16) ^
                  (static_cast<uint64_t>(align) << 4) ^
+                 (top_align ? 4ULL : 0ULL) ^
                  (wrap ? 2ULL : 0ULL) ^
                  (mono ? 1ULL : 0ULL);
   auto it = formats_.find(key);
@@ -628,7 +629,7 @@ IDWriteTextFormat* Renderer::get_format(float size, DWRITE_FONT_WEIGHT weight, T
     fmt->SetTextAlignment(align == TextAlign::Center ? DWRITE_TEXT_ALIGNMENT_CENTER
                           : align == TextAlign::Right ? DWRITE_TEXT_ALIGNMENT_TRAILING
                                                       : DWRITE_TEXT_ALIGNMENT_LEADING);
-    fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    fmt->SetParagraphAlignment(top_align ? DWRITE_PARAGRAPH_ALIGNMENT_NEAR : DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     fmt->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
   }
   auto* raw = fmt.Get();
@@ -644,9 +645,10 @@ void Renderer::draw_text(const std::string& utf8,
                          TextAlign align,
                          bool single_line,
                          bool ellipsis,
-                         bool mono) {
+                         bool mono,
+                         bool top_align) {
   if (utf8.empty()) return;
-  auto* fmt = get_format(size, weight, align, !single_line, mono);
+  auto* fmt = get_format(size, weight, align, !single_line, mono, top_align);
   if (!fmt) return;
   std::wstring w = util::to_wide(utf8);
   brush_->SetColor(color);
@@ -1574,14 +1576,23 @@ void Renderer::draw_icon(Icon icon, float cx, float cy, float size, const D2D1_C
       line(5.6f, 5.6f, 7.4f, 7.4f); line(16.6f, 16.6f, 18.4f, 18.4f);
       line(18.4f, 5.6f, 16.6f, 7.4f); line(7.4f, 16.6f, 5.6f, 18.4f);
       break;
-    case Icon::Help:
+    case Icon::Help: {
       circ(12, 12, 9);
-      line(9.8f, 9.5f, 12, 7.5f);
-      line(12, 7.5f, 14.2f, 9.5f);
-      line(14.2f, 9.5f, 12, 12.2f);
-      line(12, 12.2f, 12, 13.8f);
-      d2d_ctx_->FillEllipse(D2D1::Ellipse(pt(12, 16.7f), 1.0f * s, 1.0f * s), brush_.Get());
+      Microsoft::WRL::ComPtr<ID2D1PathGeometry> qg;
+      if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&qg))) {
+        Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(qg->Open(&sink))) {
+          sink->BeginFigure(pt(9.5f, 8.7f), D2D1_FIGURE_BEGIN_HOLLOW);
+          sink->AddArc(D2D1::ArcSegment(pt(14.5f, 8.8f), D2D1::SizeF(2.5f * s, 2.5f * s), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+          sink->AddBezier(D2D1::BezierSegment(pt(14.5f, 10.6f), pt(12.0f, 10.8f), pt(12.0f, 12.6f)));
+          sink->EndFigure(D2D1_FIGURE_END_OPEN);
+          sink->Close();
+          d2d_ctx_->DrawGeometry(qg.Get(), brush_.Get(), stroke, style.Get());
+        }
+      }
+      d2d_ctx_->FillEllipse(D2D1::Ellipse(pt(12, 16.5f), 1.0f * s, 1.0f * s), brush_.Get());
       break;
+    }
     case Icon::Expand:
       line(4, 9, 4, 4); line(4, 4, 9, 4);
       line(15, 4, 20, 4); line(20, 4, 20, 9);

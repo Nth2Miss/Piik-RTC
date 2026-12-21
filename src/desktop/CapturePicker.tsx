@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Glyph } from '../vendor/piik/src/client/ui/icons.tsx';
+import { useTr } from '../use-tr.ts';
 import type { Preferences } from '../preferences.ts';
 import {
   desktopBridge,
@@ -24,11 +25,11 @@ interface ResolvedSource {
   voice: boolean;
 }
 
-const RESOLUTIONS: { value: Preferences['resolution']; label: string }[] = [
+const RESOLUTIONS: { value: Preferences['resolution']; label: string; enLabel?: string }[] = [
   { value: '720', label: '720p' },
   { value: '1080', label: '1080p' },
   { value: '1440', label: '1440p' },
-  { value: 'native', label: '原画' },
+  { value: 'native', label: '原画', enLabel: 'Native' },
 ];
 const FRAME_RATES: Preferences['fps'][] = [15, 24, 30, 60];
 
@@ -50,6 +51,7 @@ function uniqueApps(apps: DesktopApp[]): DesktopApp[] {
 }
 
 export function DesktopCapturePicker({ preferences, max1080 = false, onClose, onConfirm }: Props) {
+  const { isEn, t } = useTr();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const confirmed = useRef(false);
   const refreshing = useRef(false);
@@ -85,7 +87,7 @@ export function DesktopCapturePicker({ preferences, max1080 = false, onClose, on
     if (refreshing.current) return;
     const bridge = desktopBridge;
     if (!bridge) {
-      setError('桌面采集组件不可用，请通过 Piik 桌面端打开。');
+      setError(t('capture.pickerUnavailable'));
       setLoading(false);
       return;
     }
@@ -204,13 +206,13 @@ export function DesktopCapturePicker({ preferences, max1080 = false, onClose, on
     ? (data?.sources.filter(source => source.kind === 'screen').findIndex(source => source.id === currentSource.id) ?? -1)
     : -1;
   const currentTitle = currentSource
-    ? currentSource.kind === 'screen' ? `屏幕 ${screenIndex >= 0 ? screenIndex + 1 : 1}` : currentSource.name
+    ? currentSource.kind === 'screen' ? t('capture.displayN', { index: screenIndex >= 0 ? screenIndex + 1 : 1 }) : currentSource.name
     : '';
 
   return <dialog
     ref={dialogRef}
     className="sw-dialog sw-capture-dialog"
-    aria-label="屏幕共享"
+    aria-label={t('capture.title')}
     onCancel={event => { event.preventDefault(); onClose(); }}
     onClick={event => {
       if (event.target !== event.currentTarget) return;
@@ -219,27 +221,27 @@ export function DesktopCapturePicker({ preferences, max1080 = false, onClose, on
     }}
   >
     <header className="dsc-head">
-      <div className="dsc-title"><h2>屏幕共享</h2><small>选择程序或屏幕，再开始共享</small></div>
-      <button type="button" className="lr-btn is-compact is-quiet" onClick={onClose} aria-label="关闭"><Glyph name="x"/></button>
+      <div className="dsc-title"><h2>{t('capture.title')}</h2><small>{t('capture.subtitle')}</small></div>
+      <button type="button" className="lr-btn is-compact is-quiet" onClick={onClose} aria-label={t('common.close')}><Glyph name="x"/></button>
     </header>
 
     <div className="dsc-body">
       <main className="dsc-main">
         <div className="dsc-toolbar">
-          <div className="dsc-tabs" role="tablist" aria-label="共享来源">
-            <button type="button" role="tab" aria-selected={tab === 'window'} className={`dsc-tab${tab === 'window' ? ' is-active' : ''}`} onClick={() => setTab('window')}>程序<span>{data?.sources.filter(source => source.kind === 'window').length ?? 0}</span></button>
-            <button type="button" role="tab" aria-selected={tab === 'screen'} className={`dsc-tab${tab === 'screen' ? ' is-active' : ''}`} onClick={() => setTab('screen')}>屏幕<span>{data?.sources.filter(source => source.kind === 'screen').length ?? 0}</span></button>
+          <div className="dsc-tabs" role="tablist" aria-label={t('capture.sourceLabel')}>
+            <button type="button" role="tab" aria-selected={tab === 'window'} className={`dsc-tab${tab === 'window' ? ' is-active' : ''}`} onClick={() => setTab('window')}>{t('capture.tabApps')}<span>{data?.sources.filter(source => source.kind === 'window').length ?? 0}</span></button>
+            <button type="button" role="tab" aria-selected={tab === 'screen'} className={`dsc-tab${tab === 'screen' ? ' is-active' : ''}`} onClick={() => setTab('screen')}>{t('capture.tabDisplays')}<span>{data?.sources.filter(source => source.kind === 'screen').length ?? 0}</span></button>
           </div>
-          <button type="button" className="lr-btn is-dense is-quiet" onClick={() => void refresh()} disabled={loading}><Glyph name="refresh" size={14}/><span className="lr-cap">刷新</span></button>
+          <button type="button" className="lr-btn is-dense is-quiet" onClick={() => void refresh()} disabled={loading}><Glyph name="refresh" size={14}/><span className="lr-cap">{t('common.refresh')}</span></button>
         </div>
 
-        {loading ? <div className="dsc-loading"><Glyph name="loader" size={22}/><span>正在读取可共享的程序和屏幕…</span></div>
-          : error ? <div className="dsc-loading dsc-error"><Glyph name="alert" size={22}/><span>{error}</span><button type="button" className="lr-btn is-dense" onClick={() => void refresh()}>重试</button></div>
-            : !sources.length ? <div className="dsc-empty"><Glyph name={tab === 'window' ? 'window' : 'display'} size={30}/><h3>{tab === 'window' ? '没有可共享的程序' : '没有检测到屏幕'}</h3><p>{tab === 'window' ? '最小化的窗口也可以共享：开始时会临时恢复，但不会抢前台。' : '请检查显示器连接后刷新。'}</p></div>
-              : <div className="dsc-grid" role="listbox" aria-label={tab === 'window' ? '程序列表' : '屏幕列表'}>
+        {loading ? <div className="dsc-loading"><Glyph name="loader" size={22}/><span>{t('capture.loading')}</span></div>
+          : error ? <div className="dsc-loading dsc-error"><Glyph name="alert" size={22}/><span>{error}</span><button type="button" className="lr-btn is-dense" onClick={() => void refresh()}>{t('common.retry')}</button></div>
+            : !sources.length ? <div className="dsc-empty"><Glyph name={tab === 'window' ? 'window' : 'display'} size={30}/><h3>{tab === 'window' ? t('capture.noApps') : t('capture.noDisplays')}</h3><p>{tab === 'window' ? t('capture.minimizedHint') : t('capture.checkDisplays')}</p></div>
+              : <div className="dsc-grid" role="listbox" aria-label={tab === 'window' ? t('capture.listApps') : t('capture.listDisplays')}>
                 {sources.map((source, index) => {
                   const selectedNow = source.id === currentId;
-                  const title = source.kind === 'screen' ? `屏幕 ${index + 1}` : source.name;
+                  const title = source.kind === 'screen' ? t('capture.displayN', { index: index + 1 }) : source.name;
                   return <button
                     type="button"
                     role="option"
@@ -253,7 +255,7 @@ export function DesktopCapturePicker({ preferences, max1080 = false, onClose, on
                         ? <img src={source.thumbnail} alt="" draggable={false}/>
                         : <span className="dsc-thumb-empty"><Glyph name={source.kind === 'screen' ? 'display' : 'window'} size={28}/></span>}
                     </span>
-                    <span className="dsc-name">{source.icon && <img className="dsc-app-icon" src={source.icon} alt=""/>}<span title={title}>{title}</span>{source.minimized && <small className="dsc-minimized">已最小化</small>}</span>
+                    <span className="dsc-name">{source.icon && <img className="dsc-app-icon" src={source.icon} alt=""/>}<span title={title}>{title}</span>{source.minimized && <small className="dsc-minimized">{t('capture.minimizedBadge')}</small>}</span>
                   </button>;
                 })}
               </div>}
@@ -261,39 +263,39 @@ export function DesktopCapturePicker({ preferences, max1080 = false, onClose, on
 
       <aside className="dsc-side">
         <section className="dsc-section">
-          <strong className="dsc-label">分辨率</strong>
-          <div className="dsc-chips">{resolutions.map(option => <button type="button" key={option.value} className={`dsc-chip${resolution === option.value ? ' is-selected' : ''}`} aria-pressed={resolution === option.value} onClick={() => setResolution(option.value)}>{option.label}</button>)}</div>
-          {max1080 && <p className="dsc-note">即构共享画面最高为 1080P，已隐藏 1440P 和原画。</p>}
+          <strong className="dsc-label">{t('conn.resolution')}</strong>
+          <div className="dsc-chips">{resolutions.map(option => <button type="button" key={option.value} className={`dsc-chip${resolution === option.value ? ' is-selected' : ''}`} aria-pressed={resolution === option.value} onClick={() => setResolution(option.value)}>{isEn && option.enLabel ? option.enLabel : option.label}</button>)}</div>
+          {max1080 && <p className="dsc-note">{t('capture.zego1080Limit')}</p>}
         </section>
 
         <section className="dsc-section">
-          <strong className="dsc-label">帧率</strong>
+          <strong className="dsc-label">{t('capture.fpsLabel')}</strong>
           <div className="dsc-chips">{FRAME_RATES.map(value => <button type="button" key={value} className={`dsc-chip${fps === value ? ' is-selected' : ''}`} aria-pressed={fps === value} onClick={() => setFps(value)}>{value} fps</button>)}</div>
         </section>
 
         <section className="dsc-section">
-          <strong className="dsc-label">音频</strong>
+          <strong className="dsc-label">{t('capture.audioSection')}</strong>
           {tab === 'window' ? <>
-            <label className="dsc-check"><input type="checkbox" checked={audio && appAudioReady} disabled={!appAudioReady} onChange={event => setAudio(event.target.checked)}/><span>共享该程序的声音</span></label>
-            <p className="dsc-note">{!capabilities?.available ? '原生音频组件不可用，本次只能共享画面。' : !capabilities.processLoopback ? '当前 Windows 版本不支持程序声音，需要 Windows 10 2004（19041）或更高版本。' : currentSource && !appAudioReady ? '暂时无法识别这个程序的进程，本次只能共享画面。' : '只采集所选程序及其子进程的声音；部分程序把声音放在独立进程里时可能采集不到。'}</p>
+            <label className="dsc-check"><input type="checkbox" checked={audio && appAudioReady} disabled={!appAudioReady} onChange={event => setAudio(event.target.checked)}/><span>{t('capture.shareAppAudio')}</span></label>
+            <p className="dsc-note">{!capabilities?.available ? t('capture.audioUnavailableVideoOnly') : !capabilities.processLoopback ? t('capture.appAudioReqWin10') : currentSource && !appAudioReady ? t('capture.unknownProcessVideoOnly') : t('capture.appAudioTip')}</p>
           </> : <>
-            <label className="dsc-check"><input type="checkbox" checked={audio} onChange={event => setAudio(event.target.checked)}/><span>共享系统声音</span></label>
+            <label className="dsc-check"><input type="checkbox" checked={audio} onChange={event => setAudio(event.target.checked)}/><span>{t('capture.shareSystemAudio')}</span></label>
             {audio && <div className="dsc-filter">
-              <label className="dsc-check"><input type="checkbox" checked={filterEnabled} disabled={!filterReady} onChange={event => setFilterVoice(event.target.checked)}/><span>过滤语音软件的声音</span></label>
-              {filterEnabled && <select className="dsc-select" value={filterPid ?? ''} onChange={event => setFilterPid(event.target.value ? Number(event.target.value) : null)} aria-label="要过滤的程序">
-                {voiceApps.length === 0 && otherApps.length === 0 && <option value="">未检测到可过滤的程序</option>}
-                {voiceApps.length > 0 && <optgroup label="语音软件">{voiceApps.map(app => <option key={app.pid} value={app.pid}>{app.title || app.name}{app.pid === filterPid ? '' : ` · ${app.pid}`}</option>)}</optgroup>}
-                {otherApps.length > 0 && <optgroup label="其他程序">{otherApps.map(app => <option key={app.pid} value={app.pid}>{app.title || app.name}{app.pid === filterPid ? '' : ` · ${app.pid}`}</option>)}</optgroup>}
+              <label className="dsc-check"><input type="checkbox" checked={filterEnabled} disabled={!filterReady} onChange={event => setFilterVoice(event.target.checked)}/><span>{t('capture.filterVoice')}</span></label>
+              {filterEnabled && <select className="dsc-select" value={filterPid ?? ''} onChange={event => setFilterPid(event.target.value ? Number(event.target.value) : null)} aria-label={t('capture.appToExclude')}>
+                {voiceApps.length === 0 && otherApps.length === 0 && <option value="">{t('capture.noExcludableApps')}</option>}
+                {voiceApps.length > 0 && <optgroup label={t('capture.voiceApps')}>{voiceApps.map(app => <option key={app.pid} value={app.pid}>{app.title || app.name}{app.pid === filterPid ? '' : ` · ${app.pid}`}</option>)}</optgroup>}
+                {otherApps.length > 0 && <optgroup label={t('capture.otherApps')}>{otherApps.map(app => <option key={app.pid} value={app.pid}>{app.title || app.name}{app.pid === filterPid ? '' : ` · ${app.pid}`}</option>)}</optgroup>}
               </select>}
             </div>}
-            <p className="dsc-note">{!capabilities?.available ? '原生音频组件不可用，本次只能共享画面。' : !capabilities.processLoopback ? '当前 Windows 版本不支持过滤语音软件，你的小伙伴可能会听到回声。可改用 Windows 10 2004（19041）及以上版本。' : filterEnabled ? '开启后会自动过滤所选语音软件的声音，避免小伙伴听到回声。一次过滤一个程序；语音软件重启后请重新开始共享。' : '共享整个系统的声音。开启过滤可避免 Oopz、KOOK 等语音软件的声音被再次传出去。'}</p>
+            <p className="dsc-note">{!capabilities?.available ? t('capture.audioUnavailableVideoOnly') : !capabilities.processLoopback ? t('capture.filterVoiceReqWin10') : filterEnabled ? t('capture.filterVoiceTip') : t('capture.systemAudioTip')}</p>
           </>}
-          {capabilities?.available === false && <p className="dsc-warn"><Glyph name="alert" size={14}/><span>{capabilities.message || '原生音频组件不可用。'}</span></p>}
+          {capabilities?.available === false && <p className="dsc-warn"><Glyph name="alert" size={14}/><span>{capabilities.message || t('capture.audioUnavailable')}</span></p>}
         </section>
 
         <span className="dsc-spacer"/>
-        {currentSource && <p className="dsc-note">已选择：{currentTitle}{tab === 'window' && currentPid ? ` · PID ${currentPid}` : ''}</p>}
-        <button type="button" className="lr-btn is-primary dsc-start" disabled={!currentSource || currentResolving} onClick={confirm}><Glyph name="share"/><span className="lr-cap">{currentResolving ? '正在准备…' : '开始共享'}</span></button>
+        {currentSource && <p className="dsc-note">{t('capture.selectedPrefix', { title: currentTitle })}{tab === 'window' && currentPid ? ` · PID ${currentPid}` : ''}</p>}
+        <button type="button" className="lr-btn is-primary dsc-start" disabled={!currentSource || currentResolving} onClick={confirm}><Glyph name="share"/><span className="lr-cap">{currentResolving ? t('common.preparingShort') : t('room.startShare')}</span></button>
       </aside>
     </div>
   </dialog>;

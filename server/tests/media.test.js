@@ -115,11 +115,13 @@ test('暂停状态下订阅新音轨立即静音，恢复后才播放', async ()
   controller.setPaused(false);
   assert.equal(log.at(-1), 'play:a1');
 });
-test('accepts the 12 and 16 Mbps bitrate tiers', () => {
+test('accepts integer Mbps bitrates up to 16 Mbps and rejects out-of-range values', () => {
+  assert.equal(normalizePreferences({ ...defaults, bitrate: 11000 }).bitrate, 11000);
   assert.equal(normalizePreferences({ ...defaults, bitrate: 12000 }).bitrate, 12000);
   assert.equal(normalizePreferences({ ...defaults, bitrate: 16000 }).bitrate, 16000);
   assert.equal(captureConfig({ ...defaults, bitrateMode:'manual',bitrate:16000 }).encoderConfig.bitrateMax, 16000);
-  assert.equal(normalizePreferences({ ...defaults, bitrate: 11000 }).bitrate, defaults.bitrate);
+  assert.equal(normalizePreferences({ ...defaults, bitrate: 500 }).bitrate, defaults.bitrate);
+  assert.equal(normalizePreferences({ ...defaults, bitrate: 20000 }).bitrate, defaults.bitrate);
 });
 test('invalid persisted settings are bounded; presets produce SDK capture configuration', () => {
   const bad = normalizePreferences({ volume: Infinity, fps: 999, resolution: '<script>', bitrate: -1, optimization: 'invalid', audio: 'false' });

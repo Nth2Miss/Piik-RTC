@@ -12,6 +12,7 @@ struct AppConfig {
   bool remember_auth = true;
   bool dark_theme = false;
   bool theme_overridden = false;
+  std::string lang = "zh";
   std::string username;
   int width = 1280;
   int height = 860;
@@ -73,13 +74,18 @@ struct AppConfig {
       auto v = json::parse_or_null(raw);
       if (v.is_object()) {
         if (v.has("username")) username = v["username"].str();
+        if (v.has("lang")) lang = (v["lang"].str() == "en") ? "en" : "zh";
+        set_english(lang == "en");
         if (v.has("themeOverridden")) theme_overridden = v["themeOverridden"].as_bool(false);
         if (theme_overridden && v.has("darkTheme")) dark_theme = v["darkTheme"].as_bool(dark_theme);
         if (v.has("prefs") && v["prefs"].is_object()) {
           const auto& p = v["prefs"];
           if (p.has("resolution")) prefs.resolution = p["resolution"].str("1080");
           if (p.has("fps")) prefs.fps = p["fps"].as_int(30);
-          if (p.has("bitrate")) prefs.bitrate = p["bitrate"].as_int(3000);
+          if (p.has("bitrate")) {
+            int b = p["bitrate"].as_int(3000);
+            prefs.bitrate = (b >= 1000 && b <= 16000) ? ((b + 500) / 1000) * 1000 : 3000;
+          }
           if (p.has("bitrateMode")) prefs.bitrate_mode = p["bitrateMode"].str("auto");
           if (p.has("optimization")) prefs.optimization = p["optimization"].str("detail");
           if (p.has("audio")) prefs.audio = p["audio"].as_bool(true);
@@ -136,6 +142,7 @@ struct AppConfig {
 
     json::Value native = json::Value::object();
     native["username"] = username;
+    native["lang"] = lang;
     native["themeOverridden"] = theme_overridden;
     native["darkTheme"] = dark_theme;
     json::Value p = json::Value::object();

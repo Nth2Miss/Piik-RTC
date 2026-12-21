@@ -1,3 +1,5 @@
+import { t } from '../i18n.ts';
+
 export interface DesktopCapabilities {
   available: boolean;
   processLoopback: boolean;
@@ -184,8 +186,12 @@ export const desktopBridge: DesktopBridge | undefined = typeof window === 'undef
 export const isDesktopApp = desktopBridge?.isDesktop === true;
 
 export function desktopAudioLabel(selection: CaptureSelection, hasAudio: boolean): string {
-  if (!hasAudio || selection.audio === 'none') return '仅画面';
-  if (selection.audio === 'app') return '含程序音频';
-  if (selection.filterPid) return `含系统音频（已过滤${selection.filterName ? ` ${selection.filterName}` : '语音软件'}）`;
-  return '含系统音频';
+  if (!hasAudio || selection.audio === 'none') return t('capture.audioSummaryVideoOnly');
+  if (selection.audio === 'app') return t('capture.audioSummaryApp');
+  if (selection.filterPid) {
+    return t('capture.audioSummarySystemFiltered', {
+      target: selection.filterName || t('capture.audioSummaryVoiceApp'),
+    });
+  }
+  return t('capture.audioSummarySystem');
 }

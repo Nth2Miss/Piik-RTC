@@ -50,7 +50,7 @@ class AgoraProvider final : public IRtcProvider {
   std::atomic<bool> joined_{false};
   std::atomic<bool> publishing_video_{false};
   std::atomic<bool> publishing_audio_{false};
-  std::string encoder_path_ = "未启动";
+  std::string encoder_path_;
   void* impl_ = nullptr;
   PcmChunker pcm_chunker_;
 };

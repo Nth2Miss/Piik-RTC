@@ -1,4 +1,5 @@
 import type { CapturePipelineStats } from '../capture.ts';
+import { t } from '../i18n.ts';
 
 export class CaptureProgress {
   private stopped = false;
@@ -20,10 +21,12 @@ export class CaptureProgress {
     return new Promise((resolve, reject) => {
       const finish = (error?: Error) => { clearTimeout(timer); this.listeners.delete(check); if (error) reject(error); else resolve(); };
       const check = () => {
-        if (this.stopped) finish(new Error('画面采集已停止，请重新选择。'));
+        if (this.stopped) finish(new Error(t('capture.stoppedReselect')));
         else if (this.stats[stage] > 0) finish();
       };
-      const timer = setTimeout(() => finish(new Error(stage === 'received' ? '未收到原生采集画面，请恢复共享窗口后重试。' : '采集画面未成功输出，请重新选择采集来源后重试。')), timeout);
+      const timer = setTimeout(() => finish(new Error(stage === 'received'
+        ? t('capture.nativeNoFrame')
+        : t('capture.noOutputReselect'))), timeout);
       this.listeners.add(check); check();
     });
   }

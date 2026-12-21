@@ -41,7 +41,7 @@ struct AgoraImpl final : public agora::rtc::IRtcEngineEventHandler, public agora
     std::string detail = msg ? msg : "";
     util::log_write("agora onError: " + std::to_string(err) + " " + detail);
     if (err == agora::ERR_TOKEN_EXPIRED || err == agora::ERR_INVALID_TOKEN) {
-      if (callbacks.on_error) callbacks.on_error("声网 Token 已过期或无效（" + std::to_string(err) + "）。");
+      if (callbacks.on_error) callbacks.on_error(t("rtc.agora.tokenExpired", {{"code", std::to_string(err)}}));
     }
   }
 
@@ -98,7 +98,9 @@ struct AgoraImpl final : public agora::rtc::IRtcEngineEventHandler, public agora
   }
 
   void onLocalVideoStats(agora::rtc::VIDEO_SOURCE_TYPE, const agora::rtc::LocalVideoStats& stats) override {
-    std::string enc_desc = stats.hwEncoderAccelerating ? "BGRA 内存（声网硬件编码加速）" : "BGRA 内存（声网软件编码）";
+    std::string enc_desc = stats.hwEncoderAccelerating
+                               ? t("rtc.agora.bgHw")
+                               : t("rtc.agora.bgSw");
     {
       std::lock_guard<std::mutex> lk(state_gate);
       if (encoder_path_ptr) *encoder_path_ptr = enc_desc;
@@ -195,14 +197,14 @@ bool AgoraProvider::ensure_dll_loaded(std::string& error) {
   static bool loaded = false;
   std::wstring dir = NativeRuntime::resolve_directory("agora");
   if (dir.empty()) {
-    error = "未找到声网原生组件（agora_rtc_sdk.dll），请先安装原生组件。";
+    error = t("rtc.agora.missingDll");
     return false;
   }
   SetDllDirectoryW(dir.c_str());
   if (loaded) return true;
   HMODULE mod = LoadLibraryExW((dir + L"\\agora_rtc_sdk.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
   if (!mod) {
-    error = "加载声网 SDK（agora_rtc_sdk.dll）失败，错误码：" + std::to_string(GetLastError());
+    error = t("rtc.agora.loadFailed", {{"code", std::to_string(GetLastError())}});
     return false;
   }
   loaded = true;
@@ -230,7 +232,7 @@ bool AgoraProvider::join(const std::string& app_id,
   impl->engine = createAgoraRtcEngine();
   if (!impl->engine) {
     delete impl;
-    error = "创建声网 RTC 引擎失败。";
+    error = t("rtc.agora.createEngineFailed");
     return false;
   }
 
@@ -242,7 +244,7 @@ bool AgoraProvider::join(const std::string& app_id,
   if (r != 0) {
     impl->engine->release();
     delete impl;
-    error = "初始化声网 RTC 引擎失败（" + std::to_string(r) + "）。";
+    error = t("rtc.agora.initEngineFailed", {{"code", std::to_string(r)}});
     return false;
   }
 
@@ -275,7 +277,7 @@ bool AgoraProvider::join(const std::string& app_id,
     if (impl->media) impl->media->registerVideoFrameObserver(nullptr);
     impl->engine->release();
     delete impl;
-    error = "加入声网频道失败（" + std::to_string(r) + "）。";
+    error = t("rtc.agora.joinFailed", {{"code", std::to_string(r)}});
     return false;
   }
 
@@ -312,13 +314,13 @@ void AgoraProvider::leave() {
   }
   delete impl;
   pcm_chunker_.reset();
-  encoder_path_ = "未启动";
+  encoder_path_.clear();
 }
 
 bool AgoraProvider::start_video(int width, int height, int fps, int max_bitrate_kbps, const std::string& optimization, std::string& error) {
   std::lock_guard<std::mutex> lock(gate_);
   auto* impl = static_cast<AgoraImpl*>(impl_);
-  if (!impl || !impl->engine) { error = "声网引擎未连接。"; return false; }
+  if (!impl || !impl->engine) { error = t("rtc.agora.notConnected"); return false; }
 
   agora::rtc::VideoEncoderConfiguration cfg;
   cfg.codecType = agora::rtc::VIDEO_CODEC_H264;
@@ -334,16 +336,16 @@ bool AgoraProvider::start_video(int width, int height, int fps, int max_bitrate_
   cfg.advanceOptions.encodingPreference = agora::rtc::PREFER_HARDWARE;
 
   int r = impl->engine->setVideoEncoderConfiguration(cfg);
-  if (r != 0) { error = "设置声网编码参数失败（" + std::to_string(r) + "）。"; return false; }
+  if (r != 0) { error = t("rtc.agora.setConfigFailed", {{"code", std::to_string(r)}}); return false; }
 
   agora::rtc::ChannelMediaOptions opt;
   opt.publishCustomVideoTrack = true;
   r = impl->engine->updateChannelMediaOptions(opt);
-  if (r != 0) { error = "发布声网视频流失败（" + std::to_string(r) + "）。"; return false; }
+  if (r != 0) { error = t("rtc.agora.publishFailed", {{"code", std::to_string(r)}}); return false; }
 
   {
     std::lock_guard<std::mutex> lk(impl->state_gate);
-    encoder_path_ = "BGRA 内存（尝试声网硬编）";
+    encoder_path_ = t("rtc.agora.bgHwReq");
   }
   publishing_video_.store(true);
   return true;
@@ -358,7 +360,7 @@ void AgoraProvider::stop_video() {
     opt.publishCustomVideoTrack = false;
     impl->engine->updateChannelMediaOptions(opt);
   }
-  encoder_path_ = "未启动";
+  encoder_path_.clear();
 }
 
 bool AgoraProvider::start_audio() {
@@ -457,9 +459,14 @@ void AgoraProvider::renew_token(const std::string& token) {
 
 std::string AgoraProvider::encoder_path() const {
   auto* impl = static_cast<AgoraImpl*>(impl_);
-  if (!impl) return encoder_path_;
-  std::lock_guard<std::mutex> lk(impl->state_gate);
-  return encoder_path_;
+  std::string path;
+  if (!impl) {
+    path = encoder_path_;
+  } else {
+    std::lock_guard<std::mutex> lk(impl->state_gate);
+    path = encoder_path_;
+  }
+  return path.empty() ? t("rtc.encoderNotStarted") : path;
 }
 
 std::string AgoraProvider::sdk_version() const {
@@ -472,10 +479,10 @@ std::string AgoraProvider::sdk_version() const {
 
 AgoraProvider::AgoraProvider() = default;
 AgoraProvider::~AgoraProvider() = default;
-bool AgoraProvider::ensure_dll_loaded(std::string& error) { error = "构建时未找到声网 SDK。"; return false; }
-bool AgoraProvider::join(const std::string&, const std::string&, const std::string&, uint32_t, ID3D11Device*, ID3D11DeviceContext*, const RtcCallbacks&, std::string& error) { error = "构建时未找到声网 SDK。"; return false; }
+bool AgoraProvider::ensure_dll_loaded(std::string& error) { error = t("rtc.agora.noSdk"); return false; }
+bool AgoraProvider::join(const std::string&, const std::string&, const std::string&, uint32_t, ID3D11Device*, ID3D11DeviceContext*, const RtcCallbacks&, std::string& error) { error = t("rtc.agora.noSdk"); return false; }
 void AgoraProvider::leave() {}
-bool AgoraProvider::start_video(int, int, int, int, const std::string&, std::string& error) { error = "构建时未找到声网 SDK。"; return false; }
+bool AgoraProvider::start_video(int, int, int, int, const std::string&, std::string& error) { error = t("rtc.agora.noSdk"); return false; }
 void AgoraProvider::stop_video() {}
 bool AgoraProvider::start_audio() { return false; }
 void AgoraProvider::stop_audio() {}
@@ -487,7 +494,7 @@ bool AgoraProvider::subscribe_audio(const std::string&, bool) { return false; }
 void AgoraProvider::request_key_frame(const std::string&) {}
 void AgoraProvider::set_playback_volume(int) {}
 void AgoraProvider::renew_token(const std::string&) {}
-std::string AgoraProvider::encoder_path() const { return "未集成"; }
+std::string AgoraProvider::encoder_path() const { return t("rtc.encoderNotIntegrated"); }
 std::string AgoraProvider::sdk_version() const { return "unavailable"; }
 
 #endif

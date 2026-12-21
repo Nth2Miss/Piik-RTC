@@ -1,4 +1,5 @@
 import type { UID } from 'agora-rtc-sdk-ng';
+import { t } from './i18n.ts';
 import type { Preferences } from './preferences';
 import type { RtcProvider } from './types';
 import { AgoraRtcAdapter } from './rtc/agora.ts';
@@ -30,7 +31,7 @@ export class RtcClient {
     for (const handler of handlers || []) handler(...args);
   }
   private current(): RtcAdapter {
-    if (!this.adapter) throw new Error('媒体组件尚未初始化。');
+    if (!this.adapter) throw new Error(t('rtc.sdkNotInitialized'));
     return this.adapter;
   }
   get remoteUsers(): RtcRemoteUser[] { return this.adapter?.remoteUsers ?? []; }
@@ -42,7 +43,7 @@ export class RtcClient {
   }
   get nativeRtc() { return this.adapter instanceof VolcNativeAdapter; }
   captureNative(selection: CaptureSelection, preferences: Preferences) {
-    if (!(this.adapter instanceof VolcNativeAdapter)) throw new Error('原生媒体组件尚未初始化。');
+    if (!(this.adapter instanceof VolcNativeAdapter)) throw new Error(t('rtc.nativeSdkNotInitialized'));
     return this.adapter.capture(selection,preferences);
   }
   join(appId: string | number, room: string, token: string, uid: number): Promise<UID> {

@@ -2,10 +2,12 @@
 #include <windows.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
+#include "core/i18n_catalog.hpp"
 
 namespace piik {
 
@@ -14,11 +16,57 @@ inline constexpr const char* kProviderOrder[4] = {"volc", "volc2", "agora", "zeg
 inline constexpr int kQuotaReserveMinutes = 500;
 inline constexpr int kZegoMaxBitrate = 10000;
 
+inline std::atomic<bool> g_english{false};
+
+inline bool is_english() {
+  return g_english.load(std::memory_order_relaxed);
+}
+
+inline void set_english(bool en) {
+  g_english.store(en, std::memory_order_relaxed);
+}
+
+using I18nArg = std::pair<std::string_view, std::string>;
+
+inline std::string t(std::string_view key) {
+  const auto* e = i18n::find_entry(key);
+  if (!e) return std::string(key);
+  return std::string(is_english() ? e->en : e->zh);
+}
+
+inline std::string t(std::string_view key, std::initializer_list<I18nArg> params) {
+  const std::string tmpl = t(key);
+  std::string out;
+  out.reserve(tmpl.size() + 16);
+  for (size_t i = 0; i < tmpl.size(); ++i) {
+    if (tmpl[i] == '{') {
+      size_t close = tmpl.find('}', i + 1);
+      if (close != std::string::npos) {
+        std::string_view name(tmpl.data() + i + 1, close - i - 1);
+        const I18nArg* found = nullptr;
+        for (const auto& p : params) {
+          if (p.first == name) {
+            found = &p;
+            break;
+          }
+        }
+        if (found) {
+          out.append(found->second);
+          i = close;
+          continue;
+        }
+      }
+    }
+    out.push_back(tmpl[i]);
+  }
+  return out;
+}
+
 inline std::string provider_label(const std::string& provider) {
-  if (provider == "volc") return "火山引擎 1";
-  if (provider == "volc2") return "火山引擎 2";
-  if (provider == "agora") return "声网";
-  if (provider == "zego") return "即构 ZEGO";
+  if (provider == "volc") return t("provider.volc");
+  if (provider == "volc2") return t("provider.volc2");
+  if (provider == "agora") return t("provider.agora");
+  if (provider == "zego") return t("provider.zego");
   return provider;
 }
 

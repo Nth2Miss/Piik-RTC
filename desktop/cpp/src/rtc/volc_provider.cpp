@@ -88,14 +88,14 @@ struct VolcImpl final : public bytertc::IRTCEngineEventHandler, public bytertc::
 
   void onError(int code) override {
     util::log_write("volc onError: " + std::to_string(code));
-    if (callbacks.on_error) callbacks.on_error("火山 RTC 错误（" + std::to_string(code) + "）。");
+    if (callbacks.on_error) callbacks.on_error(t("rtc.volc.error", {{"code", std::to_string(code)}}));
   }
   void onRoomStateChangedWithReason(const char*, const char*, bytertc::RoomState state, bytertc::RoomStateChangeReason reason) override {
     if (!callbacks.on_connection) return;
     if (state == bytertc::kRoomStateJoinSuccess) callbacks.on_connection("CONNECTED");
     else if (state == bytertc::kRoomStateJoinFailed) {
       callbacks.on_connection("FAILED");
-      if (callbacks.on_error) callbacks.on_error("火山房间连接失败（" + std::to_string(static_cast<int>(reason)) + "）。");
+      if (callbacks.on_error) callbacks.on_error(t("rtc.volc.joinFailed", {{"code", std::to_string(static_cast<int>(reason))}}));
     } else {
       callbacks.on_connection("DISCONNECTED");
     }
@@ -172,13 +172,13 @@ bool VolcProvider::ensure_dll_loaded(std::string& error) {
   if (loaded) return true;
   std::wstring dir = find_component_directory();
   if (dir.empty()) {
-    error = "未找到火山原生组件（VolcEngineRTC.dll）。请运行 npm run desktop:native:build 或先用旧桌面端安装组件。";
+    error = t("rtc.volc.missingDll");
     return false;
   }
   SetDllDirectoryW(dir.c_str());
   HMODULE mod = LoadLibraryExW((dir + L"\\VolcEngineRTC.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
   if (!mod) {
-    error = "加载 VolcEngineRTC.dll 失败，错误码：" + std::to_string(GetLastError());
+    error = t("rtc.volc.loadFailed", {{"code", std::to_string(GetLastError())}});
     return false;
   }
   loaded = true;
@@ -211,7 +211,7 @@ bool VolcProvider::join(const std::string& app_id,
   impl->engine = bytertc::IRTCEngine::createRTCEngine(cfg, impl);
   if (!impl->engine) {
     delete impl;
-    error = "创建火山 RTC 引擎失败。";
+    error = t("rtc.volc.createEngineFailed");
     return false;
   }
 
@@ -232,7 +232,7 @@ bool VolcProvider::join(const std::string& app_id,
   if (!impl->room) {
     bytertc::IRTCEngine::destroyRTCEngine();
     delete impl;
-    error = "创建火山 RTC 房间失败。";
+    error = t("rtc.volc.createRoomFailed");
     return false;
   }
   impl->room->setRTCRoomEventHandler(impl);
@@ -251,7 +251,7 @@ bool VolcProvider::join(const std::string& app_id,
     impl->room->destroy();
     bytertc::IRTCEngine::destroyRTCEngine();
     delete impl;
-    error = "加入火山房间失败，错误码：" + std::to_string(ret);
+    error = t("rtc.volc.joinError", {{"code", std::to_string(ret)}});
     return false;
   }
 
@@ -300,13 +300,13 @@ void VolcProvider::leave() {
   pcm_chunker_.reset();
   d3d11_active_.store(false);
   bgra_fallback_.store(false);
-  encoder_path_ = "未启动";
+  encoder_path_.clear();
 }
 
 bool VolcProvider::start_video(int width, int height, int fps, int max_bitrate_kbps, const std::string& optimization, std::string& error) {
   std::lock_guard<std::mutex> lock(gate_);
   auto* impl = static_cast<VolcImpl*>(impl_);
-  if (!impl || !impl->engine || !impl->room) { error = "火山引擎未连接。"; return false; }
+  if (!impl || !impl->engine || !impl->room) { error = t("rtc.volc.notConnected"); return false; }
 
   bytertc::VideoEncoderConfig cfg{};
   cfg.width = width;
@@ -319,18 +319,19 @@ bool VolcProvider::start_video(int width, int height, int fps, int max_bitrate_k
                                      ? bytertc::VideoEncodePreference::kVideoEncodePreferenceAuto
                                      : bytertc::VideoEncodePreference::kVideoEncodePreferenceFramerate;
   int r = impl->engine->setVideoEncoderConfig(cfg);
-  if (r < 0) { error = "设置编码参数失败（" + std::to_string(r) + "）。"; return false; }
+  if (r < 0) { error = t("rtc.volc.setConfigFailed", {{"code", std::to_string(r)}}); return false; }
 
   r = impl->engine->setVideoSourceType(bytertc::kVideoSourceTypeExternal);
-  if (r < 0) { error = "设置外部视频源失败（" + std::to_string(r) + "）。"; return false; }
+  if (r < 0) { error = t("rtc.volc.setSourceFailed", {{"code", std::to_string(r)}}); return false; }
 
   r = impl->room->publishStreamVideo(true);
-  if (r < 0) { error = "发布视频流失败（" + std::to_string(r) + "）。"; return false; }
+  if (r < 0) { error = t("rtc.volc.publishFailed", {{"code", std::to_string(r)}}); return false; }
 
   bgra_fallback_.store(false);
   d3d11_reject_count_.store(0);
   d3d11_active_.store(impl->hw_ctx != nullptr);
-  encoder_path_ = impl->hw_ctx ? "D3D11 纹理直通（尝试硬编）" : "BGRA 内存（自动硬/软编）";
+  encoder_path_ = impl->hw_ctx ? t("rtc.volc.pathZeroCopy")
+                               : t("rtc.volc.pathBgra");
   publishing_video_.store(true);
   return true;
 }
@@ -340,7 +341,7 @@ void VolcProvider::stop_video() {
   publishing_video_.store(false);
   auto* impl = static_cast<VolcImpl*>(impl_);
   if (impl && impl->room) impl->room->publishStreamVideo(false);
-  encoder_path_ = "未启动";
+  encoder_path_.clear();
 }
 
 bool VolcProvider::start_audio() {
@@ -366,7 +367,7 @@ bool VolcProvider::push_d3d11_texture(ID3D11Texture2D* texture, int width, int h
   if (!impl || !impl->engine || !impl->hw_ctx) {
     bgra_fallback_.store(true);
     d3d11_active_.store(false);
-    encoder_path_ = "BGRA 内存（无 D3D11 上下文）";
+    encoder_path_ = t("rtc.volc.pathNoD3d");
     return false;
   }
 
@@ -391,7 +392,7 @@ bool VolcProvider::push_d3d11_texture(ID3D11Texture2D* texture, int width, int h
   if (rejects >= 3) {
     bgra_fallback_.store(true);
     d3d11_active_.store(false);
-    encoder_path_ = "BGRA 内存回退（SDK 拒绝 D3D11 纹理 " + std::to_string(ret) + "）";
+    encoder_path_ = t("rtc.volc.pathFallback", {{"code", std::to_string(ret)}});
     util::log_write("volc falling back to BGRA raw memory after D3D11 error " + std::to_string(ret));
   }
   return false;
@@ -488,7 +489,7 @@ void VolcProvider::renew_token(const std::string& token) {
 }
 
 std::string VolcProvider::encoder_path() const {
-  return encoder_path_;
+  return encoder_path_.empty() ? t("rtc.encoderNotStarted") : encoder_path_;
 }
 
 std::string VolcProvider::sdk_version() const {
@@ -501,10 +502,10 @@ std::string VolcProvider::sdk_version() const {
 
 VolcProvider::VolcProvider() = default;
 VolcProvider::~VolcProvider() = default;
-bool VolcProvider::ensure_dll_loaded(std::string& error) { error = "构建时未找到火山 SDK。"; return false; }
-bool VolcProvider::join(const std::string&, const std::string&, const std::string&, uint32_t, ID3D11Device*, ID3D11DeviceContext*, const RtcCallbacks&, std::string& error) { error = "构建时未找到火山 SDK。"; return false; }
+bool VolcProvider::ensure_dll_loaded(std::string& error) { error = t("rtc.volc.noSdk"); return false; }
+bool VolcProvider::join(const std::string&, const std::string&, const std::string&, uint32_t, ID3D11Device*, ID3D11DeviceContext*, const RtcCallbacks&, std::string& error) { error = t("rtc.volc.noSdk"); return false; }
 void VolcProvider::leave() {}
-bool VolcProvider::start_video(int, int, int, int, const std::string&, std::string& error) { error = "构建时未找到火山 SDK。"; return false; }
+bool VolcProvider::start_video(int, int, int, int, const std::string&, std::string& error) { error = t("rtc.volc.noSdk"); return false; }
 void VolcProvider::stop_video() {}
 bool VolcProvider::start_audio() { return false; }
 void VolcProvider::stop_audio() {}
@@ -516,7 +517,7 @@ bool VolcProvider::subscribe_audio(const std::string&, bool) { return false; }
 void VolcProvider::request_key_frame(const std::string&) {}
 void VolcProvider::set_playback_volume(int) {}
 void VolcProvider::renew_token(const std::string&) {}
-std::string VolcProvider::encoder_path() const { return "未集成"; }
+std::string VolcProvider::encoder_path() const { return t("rtc.encoderNotIntegrated"); }
 std::string VolcProvider::sdk_version() const { return "unavailable"; }
 
 #endif

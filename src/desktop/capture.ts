@@ -1,3 +1,4 @@
+import { t } from '../i18n.ts';
 import type { CaptureTrackFactory, CapturedScreen, CapturePipelineStats } from '../capture.ts';
 import { encoderConfig, videoOptimization, sourceContentHint, type Preferences } from '../preferences.ts';
 import type { LocalTrack } from '../rtc/types.ts';
@@ -35,7 +36,7 @@ function createCanvasVideoTrack(preferences: Preferences, width: number, height:
   const context = canvas.getContext('2d', { alpha: false, desynchronized: true });
   if (!context) {
     canvas.remove();
-    throw new Error('无法创建视频画布。');
+    throw new Error(t('capture.canvasFailed'));
   }
   context.fillStyle = '#000';
   context.fillRect(0, 0, width, height);
@@ -93,7 +94,7 @@ export async function startNativeVideo(bridge: DesktopBridge, selection: Capture
   }
   if (!started.ok || !started.width || !started.height) {
     offEnded();
-    throw new Error(started.message || '无法开始画面采集。');
+    throw new Error(started.message || t('capture.startCaptureFailed'));
   }
 
   const width = Number(started.width);
@@ -258,7 +259,7 @@ async function startDesktopAudio(
   const includeApp = selection.audio === 'app';
   const pid = includeApp ? selection.pid : selection.filterPid ?? null;
   if (includeApp && !pid) {
-    onWarning('无法识别该程序的进程，本次只共享画面。');
+    onWarning(t('capture.unknownProcessVideoOnlyShort'));
     return undefined;
   }
   const mode = includeApp ? 'include' : pid ? 'exclude' : 'system';
@@ -275,14 +276,14 @@ async function startDesktopAudio(
           mode: 'system',
           onEnded: info => onWarning(info.message),
         });
-        onWarning(`过滤程序已退出，已改为共享系统声音：${errorMessage(error)}`);
+        onWarning(t('capture.filteredExitedSwitched', { error: errorMessage(error) }));
         return fallback;
       } catch (fallbackError) {
-        onWarning(`音频共享失败，本次只共享画面：${errorMessage(fallbackError)}`);
+        onWarning(t('capture.audioShareFailedVideoOnly', { error: errorMessage(fallbackError) }));
         return undefined;
       }
     }
-    onWarning(`音频共享失败，本次只共享画面：${errorMessage(error)}`);
+    onWarning(t('capture.audioShareFailedVideoOnly', { error: errorMessage(error) }));
     return undefined;
   }
 }
@@ -295,7 +296,7 @@ export async function captureDesktopScreen(
   options: { provider?: RtcProvider; bridge?: DesktopBridge; onDiagnostics?: (stats: CapturePipelineStats) => void } = {},
 ): Promise<CapturedScreen> {
   const bridge = options.bridge ?? desktopBridge;
-  if (!bridge) throw new Error('桌面采集组件不可用。');
+  if (!bridge) throw new Error(t('capture.componentUnavailable'));
 
   const tracks: LocalTrack[] = [];
   let video: NativeVideo | undefined;

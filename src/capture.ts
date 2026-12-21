@@ -1,3 +1,4 @@
+import { t } from './i18n.ts';
 import type { IAgoraRTC } from 'agora-rtc-sdk-ng';
 import { encoderConfig, videoOptimization, sourceContentHint, type Preferences } from './preferences.ts';
 import { browserVideoTrack } from './rtc/browser.ts';
@@ -81,7 +82,7 @@ export async function captureScreen(
   const tracks: LocalTrack[] = [];
   try {
     const rawVideo = stream.getVideoTracks()[0];
-    if (!rawVideo) throw new Error('浏览器没有返回共享画面，请重新选择。');
+    if (!rawVideo) throw new Error(t('capture.browserNoStream'));
     // Tell the browser encoder whether to favour frame rate or sharpness;
     // this matches the selected optimisation used by the RTC SDKs.
     rawVideo.contentHint = sourceContentHint(p);
@@ -94,10 +95,10 @@ export async function captureScreen(
           width:{ max:max1080 ? Math.min(Number(target.width), 1920) : Number(target.width) },
           height:{ max:max1080 ? Math.min(Number(target.height), 1080) : Number(target.height) },
         } : {}) });
-    } catch { throw new Error('无法应用所选共享画质，请降低帧率或分辨率后重试。'); }
+    } catch { throw new Error(t('capture.qualityApplyFailed')); }
     if (max1080) {
       const { width, height } = rawVideo.getSettings();
-      if (!width || !height || width > 1920 || height > 1080) throw new Error('无法确认即构共享画面不超过 1080P，请更换浏览器或共享来源。');
+      if (!width || !height || width > 1920 || height > 1080) throw new Error(t('capture.zegoOver1080p'));
     }
     const surface = rawVideo.getSettings().displaySurface || 'unknown';
     const settings = rawVideo.getSettings();

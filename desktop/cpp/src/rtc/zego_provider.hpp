@@ -51,7 +51,7 @@ class ZegoProvider final : public IRtcProvider {
   std::atomic<bool> publishing_video_{false};
   std::atomic<bool> publishing_audio_{false};
   std::atomic<int> playback_volume_{80};
-  std::string encoder_path_ = "未启动";
+  std::string encoder_path_;
   void* impl_holder_ = nullptr;
   PcmChunker pcm_chunker_;
 };

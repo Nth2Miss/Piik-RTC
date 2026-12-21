@@ -57,17 +57,17 @@ bool is_float_format(const WAVEFORMATEX* fmt) {
 Microsoft::WRL::ComPtr<IAudioClient> create_system_client(std::string& error) {
   Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator;
   if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)))) {
-    error = "无法初始化音频设备枚举器。";
+    error = t("capture.wasapi.enumeratorFailed");
     return nullptr;
   }
   Microsoft::WRL::ComPtr<IMMDevice> device;
   if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device))) {
-    error = "未找到可用的播放设备。";
+    error = t("capture.wasapi.noPlaybackDevice");
     return nullptr;
   }
   Microsoft::WRL::ComPtr<IAudioClient> client;
   if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf())))) {
-    error = "无法打开默认播放设备。";
+    error = t("capture.wasapi.openPlaybackFailed");
     return nullptr;
   }
   return client;
@@ -112,17 +112,17 @@ Microsoft::WRL::ComPtr<IAudioClient> create_process_client(DWORD pid, bool inclu
       &op);
   if (FAILED(hr)) {
     util::log_write("WASAPI ActivateAudioInterfaceAsync failed: pid=" + std::to_string(pid) + " hr=" + hex_hr(hr));
-    error = "启动程序音频采集失败（" + hex_hr(hr) + "）。";
+    error = t("capture.wasapi.appAudioFailed", {{"hr", hex_hr(hr)}});
     return nullptr;
   }
   if (WaitForSingleObject(handler->done, 15000) != WAIT_OBJECT_0) {
     util::log_write("WASAPI ActivateAudioInterfaceAsync timed out: pid=" + std::to_string(pid));
-    error = "启动程序音频采集超时。";
+    error = t("capture.wasapi.appAudioTimeout");
     return nullptr;
   }
   if (FAILED(handler->hr) || !handler->client) {
     util::log_write("WASAPI process loopback activate result failed: pid=" + std::to_string(pid) + " hr=" + hex_hr(handler->hr));
-    error = "无法初始化程序级音频环回（" + hex_hr(handler->hr) + "）。";
+    error = t("capture.wasapi.loopbackFailed", {{"hr", hex_hr(handler->hr)}});
     return nullptr;
   }
   return handler->client;
@@ -142,11 +142,11 @@ bool WasapiAudioCapture::start(AudioMode mode, DWORD pid, PcmCallback on_pcm, Er
   stop();
   if (mode != AudioMode::System) {
     if (!process_loopback_supported()) {
-      error = "当前 Windows 版本不支持程序声音或语音过滤（需 Win10 2004+）。";
+      error = t("capture.wasapi.win10Required");
       return false;
     }
     if (pid == 0) {
-      error = "缺少目标程序 PID。";
+      error = t("capture.wasapi.missingPid");
       return false;
     }
   }
@@ -179,7 +179,7 @@ void WasapiAudioCapture::run(AudioMode mode, DWORD pid) {
   }
   if (mode == AudioMode::Include && !process_exists(pid)) {
     running_.store(false);
-    if (on_error_) on_error_("要采集的程序已退出，请重新选择。");
+    if (on_error_) on_error_(t("capture.wasapi.targetExited"));
     CoUninitialize();
     return;
   }
@@ -260,7 +260,7 @@ void WasapiAudioCapture::run(AudioMode mode, DWORD pid) {
 
   if (!client) {
     running_.store(false);
-    std::string msg = last_err.empty() ? ("无法启动 WASAPI 音频采集（" + hex_hr(last_hr) + "）。") : last_err;
+    std::string msg = last_err.empty() ? t("capture.wasapi.startFailed", {{"hr", hex_hr(last_hr)}}) : last_err;
     if (on_error_) on_error_(msg);
     CoUninitialize();
     return;
@@ -274,7 +274,7 @@ void WasapiAudioCapture::run(AudioMode mode, DWORD pid) {
     util::log_write("WASAPI start/service failed: hr=" + hex_hr(hr));
     if (ready_event) CloseHandle(ready_event);
     running_.store(false);
-    if (on_error_) on_error_("无法启动 WASAPI 音频采集（" + hex_hr(hr) + "）。");
+    if (on_error_) on_error_(t("capture.wasapi.startFailed", {{"hr", hex_hr(hr)}}));
     CoUninitialize();
     return;
   }
@@ -294,7 +294,7 @@ void WasapiAudioCapture::run(AudioMode mode, DWORD pid) {
       UINT32 packet = 0;
       if (FAILED(capture->GetNextPacketSize(&packet))) {
         running_.store(false);
-        if (on_error_) on_error_("音频设备已断开。");
+        if (on_error_) on_error_(t("capture.wasapi.disconnected"));
         break;
       }
       if (packet == 0) break;

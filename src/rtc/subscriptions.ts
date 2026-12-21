@@ -1,3 +1,4 @@
+import { t } from '../i18n.ts';
 import type { RtcRemoteUser } from './types';
 
 /** Prevent late SDK results from restoring a subscription after timeout or exit. */
@@ -19,7 +20,7 @@ export class SubscriptionTasks {
       const value = await read();
       if (signal?.aborted || this.current.get(user) !== task) {
         if (!this.current.has(user)) await cleanup();
-        throw new Error('订阅已取消。');
+        throw new Error(t('rtc.subCancelled'));
       }
       commit(value);
     } finally {

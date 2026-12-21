@@ -55,7 +55,7 @@ class VolcProvider final : public IRtcProvider {
   std::atomic<bool> d3d11_active_{false};
   std::atomic<bool> bgra_fallback_{false};
   std::atomic<int> d3d11_reject_count_{0};
-  std::string encoder_path_ = "未启动";
+  std::string encoder_path_;
   RtcCallbacks callbacks_;
   void* impl_ = nullptr;
   ID3D11Device* d3d_device_ = nullptr;

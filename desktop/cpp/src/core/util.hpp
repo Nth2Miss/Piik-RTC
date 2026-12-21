@@ -13,6 +13,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include "core/models.hpp"
 
 namespace piik::util {
 
@@ -422,13 +423,13 @@ inline std::string format_amount(double value, bool valid) {
 
 inline std::string username_error(const std::string& raw) {
   std::string s = trim(raw);
-  if (s.empty()) return "请输入用户名。";
+  if (s.empty()) return t("username.empty");
   // Count Unicode codepoints (UTF-8)
   size_t len = 0;
   for (unsigned char c : s) {
     if ((c & 0xC0) != 0x80) ++len;
   }
-  if (len > 24) return "用户名最多 24 个字符。";
+  if (len > 24) return t("username.maxLength");
   return {};
 }
 

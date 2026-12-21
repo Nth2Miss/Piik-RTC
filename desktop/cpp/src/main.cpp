@@ -163,6 +163,7 @@ struct CmdArgs {
   std::wstring server;
   std::wstring demo_view;
   std::wstring screenshot;
+  std::wstring lang;
   DWORD restart_after = 0;
   std::wstring delete_old;
   int width = 0;
@@ -179,6 +180,7 @@ CmdArgs parse_args(LPWSTR) {
       if (arg.rfind(L"--server=", 0) == 0) out.server = arg.substr(9);
       else if (arg.rfind(L"--demo-view=", 0) == 0) out.demo_view = arg.substr(12);
       else if (arg.rfind(L"--screenshot=", 0) == 0) out.screenshot = arg.substr(13);
+      else if (arg.rfind(L"--lang=", 0) == 0) out.lang = arg.substr(7);
       else if (arg.rfind(L"--restart-after=", 0) == 0) out.restart_after = static_cast<DWORD>(_wtoi(arg.substr(16).c_str()));
       else if (arg.rfind(L"--delete-old=", 0) == 0) {
         out.delete_old = arg.substr(13);
@@ -255,6 +257,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
   piik::AppConfig config;
   config.load(args.server);
+  if (args.lang == L"en" || args.lang == L"zh") {
+    config.lang = piik::util::to_utf8(args.lang);
+    piik::set_english(config.lang == "en");
+  }
 
   WNDCLASSEXW wc{};
   wc.cbSize = sizeof(wc);
@@ -296,7 +302,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
   RECT rc{};
   GetClientRect(hwnd, &rc);
   if (!app.init(rc.right - rc.left, rc.bottom - rc.top, !args.demo_view.empty())) {
-    MessageBoxW(hwnd, L"无法初始化 Direct3D 11 / Direct2D 渲染引擎。", L"Piik-RTC", MB_OK | MB_ICONERROR);
+    MessageBoxW(hwnd,
+                piik::is_english() ? L"Failed to initialize Direct3D 11 / Direct2D renderer."
+                                   : L"无法初始化 Direct3D 11 / Direct2D 渲染引擎。",
+                L"Piik-RTC", MB_OK | MB_ICONERROR);
     g_app = nullptr;
     DestroyWindow(hwnd);
     CoUninitialize();

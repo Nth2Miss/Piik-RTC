@@ -68,7 +68,8 @@ class Renderer {
                  TextAlign align = TextAlign::Left,
                  bool single_line = true,
                  bool ellipsis = true,
-                 bool mono = false);
+                 bool mono = false,
+                 bool top_align = false);
   float measure_text_width(const std::string& utf8, float size, DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL);
 
   void draw_brand_mark(float cx, float cy, float size, const D2D1_COLOR_F& ink, float anim_sec = -1.0f, bool dark = false);
@@ -89,7 +90,7 @@ class Renderer {
  private:
   bool create_video_pipeline();
   bool create_d2d_target();
-  IDWriteTextFormat* get_format(float size, DWRITE_FONT_WEIGHT weight, TextAlign align, bool wrap, bool mono);
+  IDWriteTextFormat* get_format(float size, DWRITE_FONT_WEIGHT weight, TextAlign align, bool wrap, bool mono, bool top_align = false);
   void flush_d2d();
   void resume_d2d();
 

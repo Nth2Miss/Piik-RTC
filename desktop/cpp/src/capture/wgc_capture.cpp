@@ -296,7 +296,7 @@ void WgcCapture::idle_loop() {
     Sleep(250);
     if (!running_.load()) break;
     if (target_hwnd_ && (!IsWindow(target_hwnd_) || IsIconic(target_hwnd_))) {
-      if (on_ended_) on_ended_("窗口已关闭或最小化，共享已停止。");
+      if (on_ended_) on_ended_(t("capture.wgc.windowClosed"));
       break;
     }
     int64_t now = util::monotonic_us();
@@ -323,8 +323,8 @@ bool WgcCapture::start(const CaptureSelection& selection,
                        EndedCallback on_ended,
                        std::string& error) {
   stop();
-  if (!device_ || !context_) { error = "Direct3D 11 设备不可用。"; return false; }
-  if (!is_supported()) { error = "当前 Windows 版本不支持 Windows Graphics Capture。"; return false; }
+  if (!device_ || !context_) { error = t("capture.wgc.noD3d11"); return false; }
+  if (!is_supported()) { error = t("capture.wgc.unsupported"); return false; }
 
   fps_ = std::clamp(fps, 1, 60);
   prefer_nv12_ = prefer_nv12;
@@ -340,21 +340,21 @@ bool WgcCapture::start(const CaptureSelection& selection,
     if (!state->d3d_device) {
       delete state;
       restore_minimized_window();
-      error = "无法创建 WinRT Direct3D 设备。";
+      error = t("capture.wgc.winrtDeviceFailed");
       return false;
     }
     state->item = create_item(selection);
     if (!state->item) {
       delete state;
       restore_minimized_window();
-      error = "共享来源已关闭或不可采集。";
+      error = t("capture.wgc.sourceUnavailable");
       return false;
     }
     state->pool_size = state->item.Size();
     if (state->pool_size.Width <= 1 || state->pool_size.Height <= 1) {
       delete state;
       restore_minimized_window();
-      error = "共享来源尺寸无效。";
+      error = t("capture.wgc.invalidSize");
       return false;
     }
 
@@ -385,7 +385,7 @@ bool WgcCapture::start(const CaptureSelection& selection,
     has_last_tex_.store(false);
 
     state->closed_revoker = state->item.Closed(winrt::auto_revoke, [this](auto&&, auto&&) {
-      if (running_.load() && on_ended_) on_ended_("共享来源已关闭。");
+      if (running_.load() && on_ended_) on_ended_(t("capture.wgc.sourceClosed"));
     });
 
     state->frame_revoker = state->frame_pool.FrameArrived(winrt::auto_revoke,
@@ -421,11 +421,11 @@ bool WgcCapture::start(const CaptureSelection& selection,
                     " fps=" + std::to_string(fps_) + (prefer_nv12_ ? " prefer=NV12" : " prefer=BGRA"));
     return true;
   } catch (const winrt::hresult_error& e) {
-    error = "WGC 启动失败：" + util::to_utf8(e.message().c_str());
+    error = t("capture.wgc.startFailedDetail", {{"detail", util::to_utf8(e.message().c_str())}});
     stop();
     return false;
   } catch (...) {
-    error = "WGC 启动失败。";
+    error = t("capture.wgc.startFailed");
     stop();
     return false;
   }

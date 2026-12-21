@@ -15,6 +15,9 @@ import type { StartupRecoverySnapshot } from './rtc/volc-startup';
 import { ViewerRecovery, type ViewerRecoveryRecord } from './rtc/viewer-recovery.ts';
 import { hasVideoOutput } from './rtc/browser.ts';
 import type { LocalTrack, LocalVideoTrack, MediaKind, RtcRemoteUser, VideoTrack, VideoPlaybackState } from './rtc/types';
+import { t } from './i18n.ts';
+
+export type ConnectionStateKey = 'ready' | 'waiting' | 'connected' | 'connecting' | 'reconnecting' | 'disconnecting' | 'disconnected' | 'watchdog';
 
 export interface RoomState {
   view: 'welcome' | 'lobby' | 'room';
@@ -33,6 +36,7 @@ export interface RoomState {
   sharing: boolean;
   video?: VideoTrack;
   connection: string;
+  connectionKey?: ConnectionStateKey;
   caption: string;
   notice?: { message: string; error: boolean };
   budgetAlert?: string;
@@ -100,9 +104,9 @@ class ApiError extends Error {
 }
 export function errorText(error: unknown) {
   const e = error as { code?: string; name?: string; message?: string; msg?: string };
-  if (e.code === 'PERMISSION_DENIED' || /NotAllowed|cancel|permission denied/i.test(e.message || '')) return '未获得共享权限，请重新选择要分享的画面。';
-  if (e.name === 'TimeoutError') return '请求超时，请检查网络或稍后重试。';
-  return e.message || e.msg || '连接失败，请稍后重试。';
+  if (e.code === 'PERMISSION_DENIED' || /NotAllowed|cancel|permission denied/i.test(e.message || '')) return t('capture.permissionDenied');
+  if (e.name === 'TimeoutError') return t('net.requestTimedOutWeb');
+  return e.message || e.msg || t('net.connectionFailedLater');
 }
 const pageVersion = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '';
 let desktopVersion = '';
@@ -121,17 +125,56 @@ async function api<T>(url: string, body?: unknown, method?: string): Promise<T> 
     headers: { 'Content-Type': 'application/json', ...(pageVersion ? { 'X-Client-Version': pageVersion } : {}), ...(desktopVersion ? { 'X-Desktop-Version': desktopVersion } : {}) }, credentials: 'same-origin',
     body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15000) });
   const data = await response.json();
-  if (!response.ok) throw new ApiError(data.error || '请求失败，请稍后重试。', response.status);
+  if (!response.ok) throw new ApiError(data.error || t('net.requestFailedLater'), response.status);
   return data;
 }
 export const inviteUrl = (room: Room) => `${location.origin}/#room=${room.id}`;
+
+type CaptionState =
+  | { kind: 'idle' }
+  | { kind: 'stopped' }
+  | { kind: 'nativeEnabled' }
+  | { kind: 'sharing'; resolution: Preferences['resolution']; fps: number; selection?: CaptureSelection; surface: string; hasAudio: boolean };
+
+function formatConnection(key: ConnectionStateKey): string {
+  switch (key) {
+    case 'ready': return t('common.ready');
+    case 'waiting': return t('room.waitingShareNotice');
+    case 'connected': return t('conn.mediaConnectedLower');
+    case 'connecting': return t('room.connectingMedia');
+    case 'reconnecting': return t('conn.reconnecting');
+    case 'disconnecting': return t('common.disconnecting');
+    case 'disconnected': return t('conn.mediaDisconnectedLower');
+    case 'watchdog': return t('room.quotaMonitorDisconnected');
+  }
+}
+
+function formatCaption(caption: CaptionState): string {
+  if (caption.kind === 'idle') return t('room.pickMemberHint');
+  if (caption.kind === 'stopped') return t('room.shareStoppedKeepOthers');
+  if (caption.kind === 'nativeEnabled') return t('room.nativeEnabledNext');
+  const sourceAudio = caption.surface === 'monitor'
+    ? t('capture.sourceSystem')
+    : caption.surface === 'window'
+      ? t('capture.sourceWindow')
+      : t('capture.sourceTab');
+  const audioLabel = caption.selection
+    ? desktopAudioLabel(caption.selection, caption.hasAudio)
+    : caption.hasAudio
+      ? t('capture.captionWithAudio', { source: sourceAudio })
+      : t('capture.captionVideoOnly');
+  const resolution = caption.resolution === 'native' ? t('settings.nativeResolution') : `${caption.resolution}p`;
+  return t('capture.captionFull', { resolution, fps: caption.fps, audio: audioLabel });
+}
 
 /** Agora owns transport. Piik components consume this store through React. */
 export function createRoomService() {
   const client = new RtcClient();
   let preferences = { ...defaults }, name = '';
   try { preferences = normalizePreferences(JSON.parse(localStorage.getItem('screen-preferences') || '{}')); name = localStorage.getItem('screen-display-name') || ''; } catch { /* optional storage */ }
-  let state: RoomState = { view:'welcome', name, configured:false, realtime:false, ready:false, busy:false, rooms:[], members:[], connected:false, connecting:false, sharing:false, connection:'准备就绪', caption:'选择成员可切换观看，你自己的共享会继续。', preferences, providers:{ agora:false, zego:false, volc:false, volc2:false } };
+  let connKey: ConnectionStateKey = 'ready';
+  let captionState: CaptionState = { kind: 'idle' };
+  let state: RoomState = { view:'welcome', name, configured:false, realtime:false, ready:false, busy:false, rooms:[], members:[], connected:false, connecting:false, sharing:false, connection:formatConnection(connKey), connectionKey:connKey, caption:formatCaption(captionState), preferences, providers:{ agora:false, zego:false, volc:false, volc2:false } };
   const listeners = new Set<() => void>();
   const issues: { at:string; kind:string; message:string }[] = [];
   const mediaHistory: ConnectionSnapshot[] = [];
@@ -183,7 +226,7 @@ export function createRoomService() {
       if (uid === state.uid) continue;
       const remote = client.remoteUsers.find(user => user.uid === uid);
       const volc = state.room?.provider === 'volc' || state.room?.provider === 'volc2';
-      result.push({ uid, name:known.get(uid)?.name || `成员 ${uid}`, sharing:remote ? remote.hasVideo || (volc && !!known.get(uid)?.sharing) : known.get(uid)?.sharing || false, isOwner:known.get(uid)?.isOwner || false });
+      result.push({ uid, name:known.get(uid)?.name || t('room.memberFallback', { uid }), sharing:remote ? remote.hasVideo || (volc && !!known.get(uid)?.sharing) : known.get(uid)?.sharing || false, isOwner:known.get(uid)?.isOwner || false });
     }
     return result;
   }
@@ -250,7 +293,7 @@ export function createRoomService() {
           const person = state.members.find(member => member.uid === state.selected);
           snapshot.remote = {
             observation:stats.observation,
-            uid:Number(state.selected), name:person?.name || `成员 ${state.selected}`,
+            uid:Number(state.selected), name:person?.name || t('room.memberFallback', { uid: state.selected }),
             width:Math.round(stats.receiveResolutionWidth || 0), height:Math.round(stats.receiveResolutionHeight || 0),
             receiveFrameRate:stats.receiveFrameRate, decodeFrameRate:stats.decodeFrameRate, renderFrameRate:stats.renderFrameRate,
             codec:stats.codecType, receiveBitrate:Math.round(stats.receiveBitrate || 0),
@@ -308,14 +351,14 @@ export function createRoomService() {
     link.download = `piik-rtc-diagnostics-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    notify('诊断信息已导出，可附在问题反馈中。');
+    notify(t('help.diagExportedNotice'));
   }
   const source = new SourceController({ client,
     remote:uid => client.remoteUsers.find(user => user.uid === uid),
     video:video => emit({ video }), empty:() => emit({ video:undefined }),
     error:error => {
       if (viewerRecovery.running || leaving) recordIssue('viewer-recovery-subscribe', errorText(error));
-      else notify(`切换画面失败：${errorText(error)}`, true);
+      else notify(t('rtc.switchViewFailed', { error: errorText(error) }), true);
     },
   });
   function videoPlaybackState(): VideoPlaybackState | undefined {
@@ -344,7 +387,7 @@ export function createRoomService() {
     disconnect:() => disconnectMedia(true), connect:() => connectMedia(false), select, resubscribe:uid => select(uid, true),
     changed:record => {
       recordIssue('viewer-recovery', JSON.stringify(record));
-      if (record.status === 'failed') notify('观看连接恢复失败，请重新进入房间。', true);
+      if (record.status === 'failed') notify(t('room.restorePlaybackFailed'), true);
       else emit();
     },
   });
@@ -360,7 +403,9 @@ export function createRoomService() {
     if (uid !== undefined && !state.connected) {
       const target = members().find(person => person.uid === uid);
       if (!target?.sharing) {
-        notify(uid === state.uid ? '你还没有开始共享，点击“开始共享”选择画面。' : '对方暂未共享画面。');
+        notify(uid === state.uid
+          ? t('room.notSharingYetNotice')
+          : t('room.memberNotSharingNotice'));
         return;
       }
       try { await connectMedia(); }
@@ -371,7 +416,7 @@ export function createRoomService() {
   }
   function fallback() { void select(members().find(person => person.uid !== source.selected && person.sharing)?.uid); }
   async function token() {
-    if (!state.room) throw new Error('请先选择房间。');
+    if (!state.room) throw new Error(t('lobby.selectRoomFirst'));
     const result = await api<{ appId:string; token:string; uid:number; sessionKey:string; room:Room; displayName:string }>(`/api/rooms/${state.room.id}/token`, { sessionKey });
     sessionKey = result.sessionKey;
     emit({ uid:result.uid, room:result.room, name:result.displayName });
@@ -446,11 +491,11 @@ export function createRoomService() {
         quotaLeaseAt = Date.now();
       } else if (message.type === 'closed') {
         closeSocket();
-        notifyClosure(message.reason || '房间已关闭，请选择其他房间。');
+        notifyClosure(message.reason || t('lobby.roomClosedChooseAnother'));
         void leave().then(() => refreshRooms());
       } else if (message.type === 'expired') {
         closeSocket();
-        notify('会话已失效，请重新进入房间。', true);
+        notify(t('room.sessionExpired'), true);
         void leave().then(() => refreshRooms());
       }
     };
@@ -505,7 +550,8 @@ export function createRoomService() {
     mediaLeaving = (async () => {
       await source.select(undefined);
       try { await client.leave(); } catch (error) { if (strict) throw error; }
-      emit({ video:undefined, connection:'等待共享' });
+      connKey = 'waiting';
+      emit({ video:undefined, connection:formatConnection(connKey), connectionKey:connKey });
     })();
     try { await mediaLeaving; } finally { mediaLeaving = undefined; }
   }
@@ -523,7 +569,7 @@ export function createRoomService() {
         const result = await token();
         if (current !== attempt || !joined) return;
         await Promise.race([client.join(result.appId, state.room!.id, result.token, result.uid), new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error('媒体连接超时，请检查网络后重试。')), 25000);
+          timer = setTimeout(() => reject(new Error(t('rtc.mediaTimeout'))), 25000);
         })]);
         if (current !== attempt || !joined) return;
         cancelIdleDisconnect(); mediaRetryAt = 0;
@@ -552,7 +598,8 @@ export function createRoomService() {
       if (capture) capture.close(); else old.forEach(track => { track.stop(); track.close(); });
       capture = undefined;
     }
-    emit({ caption:'你的共享已停止，其他成员的共享继续进行。' });
+    captionState = { kind: 'stopped' };
+    emit({ caption:formatCaption(captionState) });
     if (switchSource && state.connected && !client.remoteUsers.some(user => user.hasVideo)) scheduleIdleDisconnect();
     if (switchSource) void heartbeat();
   }
@@ -584,7 +631,7 @@ export function createRoomService() {
       catch { /* the gate is optional; never block entry on it */ }
       if (!confirmed) return;
     }
-    if (room.joinable === false) throw new Error(`该房间需要 Piik-RTC v${room.minVersion} 或更高版本，请更新后再进入。`);
+    if (room.joinable === false) throw new Error(t('room.requiresVersionToJoin', { version: room.minVersion }));
     const provider = room.provider || 'agora';
     if (nativeEntryGate) {
       try { if (!(await nativeEntryGate(provider))) return; }
@@ -596,12 +643,13 @@ export function createRoomService() {
     viewerRecovery.reset();
     viewerExplicitlyCleared = false;
     await client.setProvider(provider);
-    if (provider === 'agora') getAgoraSdk().onAutoplayFailed = () => { notify('点击页面可开启当前共享的声音。'); document.addEventListener('click', () => source.resumeAudio(), { once:true }); };
+    if (provider === 'agora') getAgoraSdk().onAutoplayFailed = () => { notify(t('room.unmuteOnClick')); document.addEventListener('click', () => source.resumeAudio(), { once:true }); };
     mediaHistory.length = 0; playback = undefined;
     emit({ room });
     try {
       await token(); joined = true; revision++; participants = []; mediaIdle = true; quotaLeaseAt = Date.now();
-      emit({ view:'room', connection:'等待共享', caption:'选择成员可切换观看，你自己的共享会继续。' });
+      connKey = 'waiting'; captionState = { kind: 'idle' };
+      emit({ view:'room', connection:formatConnection(connKey), connectionKey:connKey, caption:formatCaption(captionState) });
       history.replaceState(null, '', `/#room=${room.id}`);
       await heartbeat();
       if (!joined) return;
@@ -616,7 +664,7 @@ export function createRoomService() {
     if (current !== listRevision) return;
     const active = result.rooms.find(room => room.id === state.room?.id);
     if (state.room && !active && !state.busy) {
-      let reason = '房间已关闭，请选择其他房间。';
+      let reason = t('lobby.roomClosedChooseAnother');
       try { await api<Room>(`/api/rooms/${state.room.id}`); } catch (error) { reason = errorText(error); }
       await leave(); notifyClosure(reason);
     }
@@ -635,23 +683,24 @@ export function createRoomService() {
   }
   async function activateNativeRtc() {
     const provider = state.room?.provider;
-    if (!joined || (provider !== 'volc' && provider !== 'volc2')) throw new Error('当前房间未使用火山引擎。');
-    if (state.sharing) throw new Error('请先停止共享，再启用原生组件。');
+    if (!joined || (provider !== 'volc' && provider !== 'volc2')) throw new Error(t('room.notUsingVolc'));
+    if (state.sharing) throw new Error(t('native.stopShareBeforeEnable'));
     const pending = mediaConnecting;
     if (pending) { try { await pending; } catch { /* connection failure is handled by connectMedia */ } }
-    if (!joined || state.room?.provider !== provider) throw new Error('房间已退出，原生组件将在下次进房时生效。');
-    if (state.sharing) throw new Error('请先停止共享，再启用原生组件。');
-    if (state.connecting) throw new Error('媒体正在连接，请稍后再启用原生组件。');
+    if (!joined || state.room?.provider !== provider) throw new Error(t('room.leftForNative'));
+    if (state.sharing) throw new Error(t('native.stopShareBeforeEnable'));
+    if (state.connecting) throw new Error(t('native.connectingWait'));
     const wasConnected = state.connected;
     if (wasConnected) await disconnectMedia();
     await client.setProvider(provider);
-    if (!client.nativeRtc) throw new Error('原生组件安装后仍不可用，请重启桌面端后重试。');
+    if (!client.nativeRtc) throw new Error(t('native.notAvailableAfterInstallRestart'));
     if (wasConnected) await connectMedia();
-    emit({ caption:'火山原生组件已启用，下次共享将使用原生采集。' });
+    captionState = { kind: 'nativeEnabled' };
+    emit({ caption:formatCaption(captionState) });
   }
   async function share(selection?: CaptureSelection) {
     lastCapturePipeline = undefined;
-    if (!selection && (!window.isSecureContext || !navigator.mediaDevices?.getDisplayMedia)) throw new Error('请在桌面 Chrome / Edge 中，通过 localhost 或 HTTPS 共享。');
+    if (!selection && (!window.isSecureContext || !navigator.mediaDevices?.getDisplayMedia)) throw new Error(t('capture.chromeEdgeRequired'));
     const isZego = state.room?.provider === 'zego';
     // Zego caps screen sharing at 1080P and 10 Mbps. The desktop picker can
     // offer native/1440P and the settings can exceed 10 Mbps, so clamp here.
@@ -664,7 +713,7 @@ export function createRoomService() {
     };
     const shareId = shareDiagnostics.begin(state.room!.id,state.room?.provider || 'agora',state.preferences,sharePreferences);
     try {
-    if (isZego && requestedBitrate > ZEGO_MAX_BITRATE) notify(`即构共享码率最高为 ${ZEGO_MAX_BITRATE / 1000} Mbps，已按该码率发送。`);
+    if (isZego && requestedBitrate > ZEGO_MAX_BITRATE) notify(t('rtc.zego.bitrateClamped', { mbps: ZEGO_MAX_BITRATE / 1000 }));
     // The browser picker must open while the click's activation is valid. The
     // desktop picker can connect and configure the screen encoder first, so the
     // first keyframe does not start at Volc's low default resolution.
@@ -687,19 +736,18 @@ export function createRoomService() {
     next.onEnded(() => { ended = true; if (tracks.includes(video)) void stop(); });
     try {
       if (!state.connected) await connectMedia();
-      if (ended || !joined || !state.connected) throw new Error('共享已停止，请重新选择。');
+      if (ended || !joined || !state.connected) throw new Error(t('capture.shareStoppedGeneric'));
       cancelIdleDisconnect();
       await client.publish(next.tracks, sharePreferences, { width:next.width, height:next.height });
       await next.waitForOutput?.();
-      if (ended || !joined) { await client.unpublish(next.tracks).catch(() => {}); throw new Error('共享已停止，请重新选择。'); }
+      if (ended || !joined) { await client.unpublish(next.tracks).catch(() => {}); throw new Error(t('capture.shareStoppedGeneric')); }
       tracks = next.tracks; capture = next; source.setLocal(state.uid!, video);
       shareDiagnostics.published(shareId);
       await source.select(state.uid);
-      const sourceAudio = next.surface === 'monitor' ? '系统' : next.surface === 'window' ? '窗口' : '标签页';
-      const audioLabel = selection ? desktopAudioLabel(selection, next.hasAudio) : next.hasAudio ? `含${sourceAudio}音频` : '仅画面';
-      const resolution = sharePreferences.resolution === 'native' ? '原画' : `${sharePreferences.resolution}p`;
-      emit({ caption:`${resolution} · ${sharePreferences.fps} fps · ${audioLabel}，切换观看会保留你的共享。` });
-      if (!selection && state.preferences.audio && !next.hasAudio) notify(`未获得${sourceAudio}音轨，本次仅共享画面。请在浏览器选择器中勾选共享音频。`);
+      const sourceAudio = next.surface === 'monitor' ? t('capture.sourceSystem') : next.surface === 'window' ? t('capture.sourceWindow') : t('capture.sourceTab');
+      captionState = { kind: 'sharing', resolution: sharePreferences.resolution, fps: sharePreferences.fps, selection, surface: next.surface, hasAudio: next.hasAudio };
+      emit({ caption:formatCaption(captionState) });
+      if (!selection && state.preferences.audio && !next.hasAudio) notify(t('capture.noAudioTrackBrowser', { source: sourceAudio }));
       void heartbeat();
     } catch (error) {
       lastCapturePipeline = next.diagnostics?.();
@@ -715,7 +763,16 @@ export function createRoomService() {
     }
   }
   client.on('connection-state-change', (connection:string) => {
-    emit({ connection:({ CONNECTED:'媒体已连接', CONNECTING:'正在连接媒体…', RECONNECTING:'正在重连…', DISCONNECTING:'正在断开…', DISCONNECTED: mediaIdle ? '等待共享' : '媒体未连接' } as Record<string,string>)[connection], ...(connection === 'DISCONNECTED' ? { connected:false } : connection === 'CONNECTED' ? { connected:true } : {}) });
+    const keyMap: Record<string, ConnectionStateKey> = {
+      CONNECTED: 'connected',
+      CONNECTING: 'connecting',
+      RECONNECTING: 'reconnecting',
+      DISCONNECTING: 'disconnecting',
+      DISCONNECTED: mediaIdle ? 'waiting' : 'disconnected',
+    };
+    const nextKey = keyMap[connection];
+    if (nextKey) connKey = nextKey;
+    emit({ ...(nextKey ? { connection:formatConnection(nextKey), connectionKey:nextKey } : {}), ...(connection === 'DISCONNECTED' ? { connected:false } : connection === 'CONNECTED' ? { connected:true } : {}) });
   });
   client.on('user-joined', () => { emit(); void heartbeat(); });
   client.on('billing-change', () => emit());
@@ -752,7 +809,7 @@ export function createRoomService() {
         await client.renewToken(result.token);
       }
     }
-    catch (error) { notify(`续期失败：${errorText(error)}`, true); await leave(); }
+    catch (error) { notify(t('rtc.tokenRenewFailed', { error: errorText(error) }), true); await leave(); }
     finally { renewing = false; }
   }
   client.on('token-privilege-will-expire', () => void renew());
@@ -779,8 +836,9 @@ export function createRoomService() {
     void (async () => {
       attempt++; cancelIdleDisconnect(); mediaIdle = true;
       await stop(false); await source.select(undefined); await client.leave().catch(() => {});
-      emit({ connected:false, connecting:false, video:undefined, connection:'监控连接中断' });
-      notify('余量监控连接中断，已停止媒体连接，请检查网络后重新开始共享。', true);
+      connKey = 'watchdog';
+      emit({ connected:false, connecting:false, video:undefined, connection:formatConnection(connKey), connectionKey:connKey });
+      notify(t('room.quotaMonitorStopped'), true);
     })().finally(() => { quotaWatchdogBusy = false; });
   }, 15000);
   document.addEventListener('visibilitychange', () => {
@@ -829,7 +887,7 @@ export function createRoomService() {
     setVersionEntryGate(gate?: (room: Room) => Promise<boolean>) { versionEntryGate = gate; },
     joinInvite:(value:string) => run(async () => {
       const url = new URL(value), id = new URLSearchParams(url.hash.slice(1)).get('room');
-      if (url.origin !== location.origin || !/^[a-f0-9]{12}$/.test(id || '')) throw new Error('请使用本站生成的完整邀请链接。');
+      if (url.origin !== location.origin || !/^[a-f0-9]{12}$/.test(id || '')) throw new Error(t('lobby.invalidInviteLink'));
       await enter(await api<Room>(`/api/rooms/${id}`));
     }),
     saveRoom:(fields:{name:string;description:string;provider?:RtcProvider}, room?:Room) => run(async () => {
@@ -865,9 +923,10 @@ export function createRoomService() {
     },
     async copyInvite() {
       if (!state.room) return;
-      try { await navigator.clipboard.writeText(inviteUrl(state.room)); notify('房间邀请链接已复制。'); }
-      catch { notify('无法自动复制，请从房间信息中手动复制邀请链接。', true); }
+      try { await navigator.clipboard.writeText(inviteUrl(state.room)); notify(t('room.inviteCopiedWeb')); }
+      catch { notify(t('room.inviteCopyFailed'), true); }
     },
+    syncLanguage() { emit({ connection:formatConnection(connKey), connectionKey:connKey, caption:formatCaption(captionState) }); },
     dismissNotice:() => emit({ notice:undefined }),
     dismissBudgetAlert:() => emit({ budgetAlert:undefined }),
     getConnectionSnapshot: connectionSnapshot,

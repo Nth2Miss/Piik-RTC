@@ -1,4 +1,5 @@
 import type { UID } from 'agora-rtc-sdk-ng';
+import { t } from './i18n.ts';
 import type { AudioTrack, LocalVideoTrack, RtcAdapter, RtcRemoteUser, VideoTrack } from './rtc/types';
 type Options = {
   client: Pick<RtcAdapter, 'subscribe' | 'unsubscribe'>;
@@ -49,7 +50,7 @@ export class SourceController {
       await Promise.race([this.options.client.subscribe(user, media, abort.signal), new Promise<never>((_resolve, reject) => {
         onAbort = () => reject(abort.signal.reason);
         abort.signal.addEventListener('abort', onAbort, { once:true });
-        timer = setTimeout(() => abort.abort(new Error('接收共享画面超时，请重新点击成员或检查网络。')), 12000);
+        timer = setTimeout(() => abort.abort(new Error(t('rtc.waitVideoTimeout'))), 12000);
       })]);
     } finally {
       clearTimeout(timer); abort.signal.removeEventListener('abort', onAbort);
@@ -74,7 +75,7 @@ export class SourceController {
     clearTimeout(this.republishTimer); this.republishTimer = undefined;
     this.selected = uid;
     const revision = ++this.revision;
-    this.subscribing?.abort(new Error('已切换共享来源。'));
+    this.subscribing?.abort(new Error(t('rtc.switchedSource')));
     this.chain = this.chain.then(async () => {
       if (revision !== this.revision) return;
       const current = uid === undefined ? undefined : this.options.remote(uid);

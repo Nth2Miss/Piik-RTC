@@ -128,6 +128,7 @@ class AppUI {
   void draw_switch(const D2D1_RECT_F& r, const std::string& label, Icon icon, bool checked, std::function<void()> fn);
   void draw_switch_item(const D2D1_RECT_F& r, const std::string& label, bool checked, std::function<void()> fn);
   void draw_segmented_tabs(const D2D1_RECT_F& r, const std::string& lbl0, Icon ic0, const std::string& lbl1, Icon ic1, int active_idx, std::function<void(int)> on_select);
+  void draw_lang_toggle(const D2D1_RECT_F& r);
   void draw_slider(const D2D1_RECT_F& r, int value, int min_v, int max_v, std::function<void(int)> on_change, bool light_on_dark = false);
   void draw_progress(const D2D1_RECT_F& r, const UsageInfo& u);
   void draw_progress_raw(const D2D1_RECT_F& r, bool available, double remaining, double total, bool low_warn);
@@ -223,7 +224,7 @@ class AppUI {
   uint32_t my_uid_ = 0;
   uint32_t selected_uid_ = 0;
   std::vector<Participant> participants_;
-  std::string rtc_state_ = "准备就绪";
+  std::string rtc_state_ = t("common.ready");
   bool rtc_connected_ = false;
   bool rtc_connecting_ = false;
   bool sharing_ = false;
