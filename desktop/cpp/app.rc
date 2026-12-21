@@ -1,4 +1,48 @@
+#pragma code_page(65001)
 #include <windows.h>
+
+#ifndef PIIK_VER_MAJOR
+#define PIIK_VER_MAJOR 2
+#endif
+#ifndef PIIK_VER_MINOR
+#define PIIK_VER_MINOR 0
+#endif
+#ifndef PIIK_VER_PATCH
+#define PIIK_VER_PATCH 0
+#endif
+
+#define PIIK_RC_STR2(x) #x
+#define PIIK_RC_STR(x) PIIK_RC_STR2(x)
+#define PIIK_RC_PROD_VERSION_STR PIIK_RC_STR(PIIK_VER_MAJOR) "." PIIK_RC_STR(PIIK_VER_MINOR) "." PIIK_RC_STR(PIIK_VER_PATCH)
+#define PIIK_RC_FILE_VERSION_STR PIIK_RC_PROD_VERSION_STR ".0"
 
 1 24 "app.manifest"
 101 ICON "..\\..\\public\\favicon.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION PIIK_VER_MAJOR,PIIK_VER_MINOR,PIIK_VER_PATCH,0
+ PRODUCTVERSION PIIK_VER_MAJOR,PIIK_VER_MINOR,PIIK_VER_PATCH,0
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "000004b0"
+    BEGIN
+      VALUE "CompanyName", "Nth2Miss"
+      VALUE "FileDescription", "Piik-RTC"
+      VALUE "FileVersion", PIIK_RC_FILE_VERSION_STR
+      VALUE "InternalName", "Piik-RTC"
+      VALUE "LegalCopyright", "© 2026 Nth2Miss"
+      VALUE "ProductName", "Piik-RTC"
+      VALUE "ProductVersion", PIIK_RC_PROD_VERSION_STR
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0000, 1200
+  END
+END

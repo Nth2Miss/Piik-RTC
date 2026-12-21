@@ -24,6 +24,10 @@ elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../package.json")
 endif()
 set(PIIK_DEFAULT_SERVER_URL "" CACHE STRING "Optional embedded locked server URL")
 
+string(REGEX REPLACE "^([0-9]+)\\.([0-9]+)\\.([0-9]+)$" "\\1" PIIK_VER_MAJOR "${PIIK_APP_VERSION}")
+string(REGEX REPLACE "^([0-9]+)\\.([0-9]+)\\.([0-9]+)$" "\\2" PIIK_VER_MINOR "${PIIK_APP_VERSION}")
+string(REGEX REPLACE "^([0-9]+)\\.([0-9]+)\\.([0-9]+)$" "\\3" PIIK_VER_PATCH "${PIIK_APP_VERSION}")
+
 # Optional cached SDK headers for building VolcProvider / AgoraProvider / ZegoProvider (runtime loads DLLs dynamically)
 set(VOLC_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../.cache/volc-native/volc-native-sdk/VolcEngineRTC_Windows_3.60.107.2100/VolcEngineRTC" CACHE PATH "Path to VolcEngineRTC Windows SDK")
 set(AGORA_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../.cache/agora-native/agora-native-sdk/Agora_Native_SDK_for_Windows_FULL/sdk" CACHE PATH "Path to Agora Native Windows SDK")
@@ -89,6 +93,9 @@ target_compile_definitions(PiikNative PRIVATE
   _WIN32_WINNT=0x0A00
   NTDDI_VERSION=0x0A00000B
   PIIK_APP_VERSION="${PIIK_APP_VERSION}"
+  PIIK_VER_MAJOR=${PIIK_VER_MAJOR}
+  PIIK_VER_MINOR=${PIIK_VER_MINOR}
+  PIIK_VER_PATCH=${PIIK_VER_PATCH}
   PIIK_DEFAULT_SERVER_URL="${PIIK_DEFAULT_SERVER_URL}"
 )
 
