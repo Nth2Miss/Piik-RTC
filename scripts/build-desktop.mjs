@@ -12,6 +12,8 @@ const release = path.join(root, 'release');
 const componentVersion = '3.60.107';
 const sdkVersion = '3.60.107.2100';
 const sdkHeader = path.join(root, '.cache', 'volc-native', 'volc-native-sdk', `VolcEngineRTC_Windows_${sdkVersion}`, 'VolcEngineRTC', 'include', 'bytertc_engine.h');
+const agoraHeader = path.join(root, '.cache', 'agora-native', 'agora-native-sdk', 'Agora_Native_SDK_for_Windows_FULL', 'sdk', 'high_level_api', 'include', 'IAgoraRtcEngine.h');
+const zegoHeader = path.join(root, '.cache', 'zego-native', 'zego-native-sdk', 'release', 'Library', 'x64', 'include', 'ZegoExpressSDK.h');
 
 function run(command, args, extraEnv = {}) {
   const result = spawnSync(command, args, {
@@ -81,8 +83,8 @@ if (process.platform !== 'win32') {
   process.exit(1);
 }
 
-if (!existsSync(sdkHeader) || process.argv.includes('--native-rtc')) {
-  run(process.execPath, [path.join(root, 'scripts', 'build-native-rtc.mjs')]);
+if (!existsSync(sdkHeader) || !existsSync(agoraHeader) || !existsSync(zegoHeader) || process.argv.includes('--native-rtc')) {
+  run(process.execPath, [path.join(root, 'scripts', 'build-native-rtc.mjs'), '--headers-only']);
 }
 
 const vswhere = path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft Visual Studio', 'Installer', 'vswhere.exe');
@@ -141,30 +143,15 @@ const target = path.join(release, packageVersion ? `Piik-RTC-v${packageVersion}.
 const executable = readFileSync(builtExe);
 writeFileSync(target, executable);
 const manifest = path.join(release, 'version.json');
-const writeManifest = native => writeFileSync(manifest, JSON.stringify({
+writeFileSync(manifest, JSON.stringify({
   version: packageVersion,
   exe: path.basename(target),
   exeSize: executable.length,
   exeSha256: createHash('sha256').update(executable).digest('hex'),
-  ...(native ? { native } : {}),
 }) + '\n');
-writeManifest();
 console.log(`原生桌面端：${target}（${(statSync(target).size / 1024 / 1024).toFixed(2)} MB）`);
 console.log(`版本清单：${manifest}`);
 
-const nativeMeta = path.join(release, `native-volc-v${componentVersion}.json`);
-const nativeZip = path.join(release, `native-volc-v${componentVersion}.zip`);
-if (existsSync(nativeMeta) && existsSync(nativeZip)) {
-  const native = JSON.parse(readFileSync(nativeMeta, 'utf8'));
-  writeManifest({
-    version: native.version,
-    sdk: native.sdk,
-    file: native.file,
-    size: native.size,
-    sha256: native.sha256,
-    url: `https://github.com/Nth2Miss/Piik-RTC/releases/download/v${packageVersion}/${native.file}`,
-  });
-}
 if (process.argv.includes('--native-test-bundle') && existsSync(path.join(release, 'native-volc'))) {
   const archive = path.join(release, `Piik-RTC-native-v${packageVersion}.zip`);
   run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', windowsArchiveCommand(`Compress-Archive -LiteralPath ${quotePowerShell(target)},${quotePowerShell(path.join(release, 'native-volc'))} -DestinationPath ${quotePowerShell(archive)} -Force`)]);

@@ -5,6 +5,7 @@
 #include <memory>
 #include <unordered_map>
 #include "core/util.hpp"
+#include "rtc/native_runtime.hpp"
 
 #if PIIK_HAS_VOLC_HEADERS
 #include "bytertc_engine.h"
@@ -16,44 +17,8 @@
 
 namespace piik::rtc {
 
-namespace {
-
-bool dir_has_volc(const std::wstring& dir) {
-  return util::file_exists(dir + L"\\VolcEngineRTC.dll");
-}
-
-std::wstring find_latest_installed_volc() {
-  std::wstring base = util::data_directory() + L"\\native-volc";
-  if (!util::dir_exists(base)) return {};
-  WIN32_FIND_DATAW fd{};
-  HANDLE h = FindFirstFileW((base + L"\\*").c_str(), &fd);
-  if (h == INVALID_HANDLE_VALUE) return {};
-  std::wstring best;
-  do {
-    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
-    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-    std::wstring candidate = base + L"\\" + fd.cFileName;
-    if (dir_has_volc(candidate) && candidate > best) best = candidate;
-  } while (FindNextFileW(h, &fd));
-  FindClose(h);
-  return best;
-}
-
-}  // namespace
-
 std::wstring VolcProvider::find_component_directory() {
-  std::wstring exe_dir = util::exe_directory();
-  const std::wstring candidates[] = {
-      exe_dir + L"\\native-volc",
-      exe_dir + L"\\..\\native-volc",
-      exe_dir + L"\\..\\..\\release\\native-volc",
-      exe_dir + L"\\..\\..\\..\\release\\native-volc",
-      exe_dir + L"\\..\\..\\desktop\\PiikRTC\\bin\\Release\\net48\\native-volc",
-  };
-  for (const auto& c : candidates) {
-    if (dir_has_volc(c)) return c;
-  }
-  return find_latest_installed_volc();
+  return NativeRuntime::resolve_directory("volc");
 }
 
 bool VolcProvider::is_available() {
@@ -332,6 +297,7 @@ void VolcProvider::leave() {
   }
   impl->hw_ctx = nullptr;
   delete impl;
+  pcm_chunker_.reset();
   d3d11_active_.store(false);
   bgra_fallback_.store(false);
   encoder_path_ = "未启动";
@@ -455,46 +421,20 @@ void VolcProvider::push_pcm_audio(const int16_t* samples, size_t frame_count, in
   if (!publishing_audio_.load() || !samples || frame_count == 0) return;
   auto* impl = static_cast<VolcImpl*>(impl_);
   if (!impl || !impl->engine) return;
-  channels = std::clamp(channels, 1, 2);
-  size_t chunk_frames = static_cast<size_t>(std::max(1, sample_rate / 100));  // 10ms slices required by SDK
-
-  std::lock_guard<std::mutex> lock(audio_gate_);
-  if (sample_rate != audio_rate_ || channels != audio_channels_) {
-    audio_rate_ = sample_rate;
-    audio_channels_ = channels;
-    audio_pending_frames_ = 0;
-  }
-
-  size_t offset = 0;
-  while (offset < frame_count) {
-    size_t max_buf_frames = (sizeof(audio_pending_) / sizeof(int16_t)) / static_cast<size_t>(channels);
-    size_t copy_n = std::min(frame_count - offset, max_buf_frames - audio_pending_frames_);
-    if (copy_n == 0) { audio_pending_frames_ = 0; continue; }
-    std::memcpy(audio_pending_ + audio_pending_frames_ * channels,
-                samples + offset * channels,
-                copy_n * channels * sizeof(int16_t));
-    audio_pending_frames_ += copy_n;
-    offset += copy_n;
-
-    while (audio_pending_frames_ >= chunk_frames) {
-      bytertc::AudioFrameBuilder b{};
-      b.sample_rate = static_cast<bytertc::AudioSampleRate>(sample_rate);
-      b.channel = static_cast<bytertc::AudioChannel>(channels);
-      b.data = reinterpret_cast<uint8_t*>(audio_pending_);
-      b.data_size = static_cast<int>(chunk_frames * channels * sizeof(int16_t));
-      b.deep_copy = true;
-      bytertc::IAudioFrame* frame = bytertc::buildAudioFrame(b);
-      if (frame) {
-        impl->engine->pushScreenAudioFrame(frame);
-        frame->release();
-      }
-      size_t remain = audio_pending_frames_ - chunk_frames;
-      if (remain > 0) {
-        std::memmove(audio_pending_, audio_pending_ + chunk_frames * channels, remain * channels * sizeof(int16_t));
-      }
-      audio_pending_frames_ = remain;
-    }
-  }
+  pcm_chunker_.push(samples, frame_count, sample_rate, channels,
+                    [impl](const int16_t* chunk, size_t chunk_frames, int rate, int ch) {
+                      bytertc::AudioFrameBuilder b{};
+                      b.sample_rate = static_cast<bytertc::AudioSampleRate>(rate);
+                      b.channel = static_cast<bytertc::AudioChannel>(ch);
+                      b.data = reinterpret_cast<uint8_t*>(const_cast<int16_t*>(chunk));
+                      b.data_size = static_cast<int>(chunk_frames * ch * sizeof(int16_t));
+                      b.deep_copy = true;
+                      bytertc::IAudioFrame* frame = bytertc::buildAudioFrame(b);
+                      if (frame) {
+                        impl->engine->pushScreenAudioFrame(frame);
+                        frame->release();
+                      }
+                    });
 }
 
 bool VolcProvider::subscribe_video(const std::string& stream_id, bool enabled) {

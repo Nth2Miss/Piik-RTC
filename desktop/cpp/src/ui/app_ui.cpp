@@ -113,51 +113,6 @@ bool parse_semver(const std::string& raw, int out[3]) {
   return true;
 }
 
-int compare_semver(const std::string& a, const std::string& b) {
-  int va[3] = {0, 0, 0}, vb[3] = {0, 0, 0};
-  if (!parse_semver(a, va) || !parse_semver(b, vb)) return 0;
-  for (int i = 0; i < 3; ++i) {
-    if (va[i] > vb[i]) return 1;
-    if (va[i] < vb[i]) return -1;
-  }
-  return 0;
-}
-
-std::string extract_version_token(const std::string& text) {
-  for (size_t i = 0; i < text.size(); ++i) {
-    if (text[i] < '0' || text[i] > '9') continue;
-    size_t j = i;
-    int dots = 0;
-    while (j < text.size() && ((text[j] >= '0' && text[j] <= '9') || text[j] == '.')) {
-      if (text[j] == '.') ++dots;
-      ++j;
-    }
-    if (dots >= 2) {
-      std::string cand = text.substr(i, j - i);
-      int parsed[3]{};
-      if (parse_semver(cand, parsed)) {
-        return std::to_string(parsed[0]) + "." + std::to_string(parsed[1]) + "." + std::to_string(parsed[2]);
-      }
-    }
-    i = j;
-  }
-  return {};
-}
-
-std::string extract_atom_latest_tag(const std::string& xml) {
-  size_t e0 = xml.find("<entry>");
-  size_t e1 = xml.find("</entry>", e0 == std::string::npos ? 0 : e0);
-  if (e0 == std::string::npos || e1 == std::string::npos) return {};
-  std::string entry = xml.substr(e0, e1 - e0);
-  size_t t0 = entry.find("<title>");
-  size_t t1 = entry.find("</title>", t0 == std::string::npos ? 0 : t0);
-  if (t0 != std::string::npos && t1 != std::string::npos) {
-    std::string ver = extract_version_token(entry.substr(t0 + 7, t1 - (t0 + 7)));
-    if (!ver.empty()) return ver;
-  }
-  return extract_version_token(entry);
-}
-
 void pop_utf8_char(std::string& s) {
   while (!s.empty()) {
     unsigned char back = static_cast<unsigned char>(s.back());
@@ -277,10 +232,7 @@ bool AppUI::init(int width, int height, bool skip_auto_connect) {
     view_ = View::Setup;
     focused_input_ = "server";
   }
-  wchar_t env_buf[16]{};
-  DWORD env_n = GetEnvironmentVariableW(L"PIIK_DISABLE_UPDATE", env_buf, 16);
-  bool disable_upd = env_n > 0 && (wcscmp(env_buf, L"1") == 0 || _wcsicmp(env_buf, L"true") == 0);
-  if (!disable_upd) {
+  if (!core::Updater::is_disabled()) {
     check_update(false);
   }
   return true;
@@ -449,6 +401,10 @@ void AppUI::load_demo_view(const std::string& view_name) {
       update_kind_ = UpdateDialogKind::Available;
       update_latest_version_ = "1.2.9";
       update_download_url_ = "https://github.com/Nth2Miss/Piik-RTC/releases/latest";
+      update_info_.state = "available";
+      update_info_.latest_version = "1.2.9";
+      update_info_.release.version = "1.2.9";
+      update_info_.release.asset_urls.push_back("https://github.com/Nth2Miss/Piik-RTC/releases/download/v1.2.9/Piik-RTC-v1.2.9.exe");
     } else if (view_name == "update-error") {
       update_kind_ = UpdateDialogKind::Error;
       update_error_ = "无法访问 GitHub Releases（HTTP 403），请稍后重试。";
@@ -457,6 +413,12 @@ void AppUI::load_demo_view(const std::string& view_name) {
       update_latest_version_ = PIIK_APP_VERSION;
     }
     modal_ = Modal::Update;
+  } else if (view_name == "native-install") {
+    load_demo_view("lobby");
+    native_provider_ = "agora";
+    native_status_ = rtc::NativeRuntime::status("agora");
+    native_stage_ = NativeInstallStage::Confirm;
+    modal_ = Modal::NativeInstall;
   } else {
     view_ = View::Setup;
   }
@@ -478,9 +440,13 @@ bool AppUI::save_screenshot(const std::wstring& path) {
 
 void AppUI::shutdown() {
   if (shutting_down_.exchange(true)) return;
+  update_cancel_.store(true);
+  native_cancel_.store(true);
   stop_share();
   ws_.disconnect();
   volc_.leave();
+  agora_.leave();
+  zego_.leave();
   delete wgc_;
   wgc_ = nullptr;
 }
@@ -956,11 +922,152 @@ void AppUI::save_room() {
   }).detach();
 }
 
-void AppUI::join_room(const Room& room) {
-  if (!room.joinable) {
-    show_notice("该房间要求 Piik-RTC v" + room.min_version + " 或更高版本。", true);
+rtc::IRtcProvider* AppUI::rtc_for(const std::string& provider) {
+  if (provider == "volc" || provider == "volc2") return &volc_;
+  if (provider == "agora") return &agora_;
+  if (provider == "zego") return &zego_;
+  return nullptr;
+}
+
+rtc::IRtcProvider* AppUI::active_rtc() {
+  return rtc_for(current_room_.provider);
+}
+
+void AppUI::start_room_rtc() {
+  start_room_rtc(last_rtc_app_id_, last_rtc_token_);
+}
+
+void AppUI::start_room_rtc(const std::string& app_id, const std::string& token) {
+  rtc::IRtcProvider* rtc = active_rtc();
+  if (!rtc) {
+    rtc_connecting_ = false;
+    rtc_state_ = "不支持的服务商";
+    show_notice("当前客户端暂不支持服务商 " + provider_label(current_room_.provider) + "。", true);
     return;
   }
+  if (rtc != &volc_) volc_.leave();
+  if (rtc != &agora_) agora_.leave();
+  if (rtc != &zego_) zego_.leave();
+
+  auto rt = rtc::NativeRuntime::status(current_room_.provider);
+  if (rt.supported && !rt.available) {
+    rtc_connecting_ = false;
+    rtc_state_ = "需安装原生组件";
+    open_native_install(current_room_.provider, false, false);
+    return;
+  }
+  if (app_id.empty() || token.empty()) {
+    rtc_connecting_ = false;
+    rtc_state_ = "凭据缺失";
+    show_notice("缺少房间 RTC 鉴权凭据，请重新进入房间。", true);
+    return;
+  }
+
+  rtc::RtcCallbacks cb;
+  cb.on_connection = [this](const std::string& st) {
+    post_ui([this, st] {
+      if (st == "CONNECTED") { rtc_connected_ = true; rtc_connecting_ = false; rtc_state_ = "已连接"; }
+      else if (st == "RECONNECTING") { rtc_connected_ = false; rtc_connecting_ = true; rtc_state_ = "正在重连…"; }
+      else if (st == "FAILED") { rtc_connected_ = false; rtc_connecting_ = false; rtc_state_ = "连接失败"; }
+      else { rtc_connected_ = false; rtc_connecting_ = false; rtc_state_ = "已断开"; }
+      mark_dirty();
+    });
+  };
+  cb.on_token_will_expire = [this] { post_ui([this] { renew_rtc_token(); }); };
+  cb.on_publication = [this](uint32_t uid, const std::string& stream_id, bool is_video, bool published) {
+    post_ui([this, uid, stream_id, is_video, published] {
+      if (uid == my_uid_) return;
+      Participant* found = nullptr;
+      for (auto& p : participants_) if (p.uid == uid) { found = &p; break; }
+      if (!found) {
+        participants_.push_back({uid, "成员 " + std::to_string(uid), published && is_video, false, published && is_video, stream_id});
+        found = &participants_.back();
+      }
+      if (is_video) {
+        found->has_video = published;
+        found->sharing = published;
+        if (published) found->stream_id = stream_id;
+        if (published && selected_uid_ == 0) {
+          select_participant(uid);
+        } else if (!published && selected_uid_ == uid) {
+          selected_uid_ = 0;
+          active_remote_stream_.clear();
+          renderer_.clear_video();
+          for (const auto& p : participants_) {
+            if (p.uid != my_uid_ && p.sharing && !p.stream_id.empty()) { select_participant(p.uid); break; }
+          }
+        }
+      }
+      mark_dirty();
+    });
+  };
+  cb.on_user_left = [this](uint32_t uid) {
+    post_ui([this, uid] {
+      bool was_sel = (selected_uid_ == uid);
+      participants_.erase(std::remove_if(participants_.begin(), participants_.end(),
+                                         [uid](const Participant& p) { return p.uid == uid; }),
+                          participants_.end());
+      if (was_sel) {
+        selected_uid_ = 0;
+        active_remote_stream_.clear();
+        renderer_.clear_video();
+        for (const auto& p : participants_) {
+          if (p.uid != my_uid_ && p.sharing && !p.stream_id.empty()) { select_participant(p.uid); break; }
+        }
+      }
+      mark_dirty();
+    });
+  };
+  cb.on_local_stats = [this](const LocalVideoStats& st) {
+    std::lock_guard<std::mutex> lock(stats_gate_);
+    local_stats_ = st;
+  };
+  cb.on_remote_stats = [this](const RemoteVideoStats& st) {
+    std::lock_guard<std::mutex> lock(stats_gate_);
+    remote_stats_ = st;
+  };
+  cb.on_error = [this](const std::string& msg) {
+    post_ui([this, msg] { show_notice(msg, true); });
+  };
+  cb.on_remote_frame = [this](const RawFrameI420& frame) {
+    if (paused_ || frame.stream_id != active_remote_stream_) return;
+    renderer_.upload_remote_i420(frame);
+    dirty_.store(true);
+  };
+
+  rtc_connecting_ = true;
+  rtc_state_ = "正在连接…";
+  std::string err;
+  if (!rtc->join(app_id, current_room_.id, token, my_uid_,
+                 renderer_.d3d_device(), renderer_.d3d_context(), cb, err)) {
+    rtc_connecting_ = false;
+    rtc_state_ = "原生组件不可用";
+    show_notice(err, true);
+  }
+  rtc->set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
+}
+
+void AppUI::join_room(const Room& room) {
+  if (!room.joinable) {
+    update_kind_ = UpdateDialogKind::BlockedVersion;
+    update_blocked_min_ = room.min_version;
+    update_blocked_room_ = room.name;
+    if (update_download_url_.empty()) {
+      update_download_url_ = "https://github.com/Nth2Miss/Piik-RTC/releases/latest";
+    }
+    modal_ = Modal::Update;
+    if (!update_busy_ && update_info_.state.empty()) check_update(false);
+    mark_dirty();
+    return;
+  }
+  auto rt = rtc::NativeRuntime::status(room.provider);
+  if (rt.supported && !rt.available) {
+    native_pending_room_ = room;
+    native_has_pending_room_ = true;
+    open_native_install(room.provider, true, false);
+    return;
+  }
+  native_has_pending_room_ = false;
   busy_.store(true);
   rtc_connecting_ = true;
   rtc_state_ = "正在连接…";
@@ -1039,96 +1146,11 @@ void AppUI::join_room(const Room& room) {
                     });
                   });
 
-      // Initialize RTC engine
-      std::string provider = current_room_.provider;
-      if (provider == "volc" || provider == "volc2") {
-        std::string app_id = j["appId"].str();
-        std::string token = j["token"].str();
-        rtc::RtcCallbacks cb;
-        cb.on_connection = [this](const std::string& st) {
-          post_ui([this, st] {
-            if (st == "CONNECTED") { rtc_connected_ = true; rtc_connecting_ = false; rtc_state_ = "已连接"; }
-            else if (st == "RECONNECTING") { rtc_connected_ = false; rtc_connecting_ = true; rtc_state_ = "正在重连…"; }
-            else if (st == "FAILED") { rtc_connected_ = false; rtc_connecting_ = false; rtc_state_ = "连接失败"; }
-            else { rtc_connected_ = false; rtc_connecting_ = false; rtc_state_ = "已断开"; }
-            mark_dirty();
-          });
-        };
-        cb.on_token_will_expire = [this] { post_ui([this] { renew_rtc_token(); }); };
-        cb.on_publication = [this](uint32_t uid, const std::string& stream_id, bool is_video, bool published) {
-          post_ui([this, uid, stream_id, is_video, published] {
-            if (uid == my_uid_) return;
-            Participant* found = nullptr;
-            for (auto& p : participants_) if (p.uid == uid) { found = &p; break; }
-            if (!found) {
-              participants_.push_back({uid, "成员 " + std::to_string(uid), published && is_video, false, published && is_video, stream_id});
-              found = &participants_.back();
-            }
-            if (is_video) {
-              found->has_video = published;
-              found->sharing = published;
-              if (published) found->stream_id = stream_id;
-              if (published && selected_uid_ == 0) {
-                select_participant(uid);
-              } else if (!published && selected_uid_ == uid) {
-                selected_uid_ = 0;
-                active_remote_stream_.clear();
-                renderer_.clear_video();
-                for (const auto& p : participants_) {
-                  if (p.uid != my_uid_ && p.sharing && !p.stream_id.empty()) { select_participant(p.uid); break; }
-                }
-              }
-            }
-            mark_dirty();
-          });
-        };
-        cb.on_user_left = [this](uint32_t uid) {
-          post_ui([this, uid] {
-            bool was_sel = (selected_uid_ == uid);
-            participants_.erase(std::remove_if(participants_.begin(), participants_.end(),
-                                               [uid](const Participant& p) { return p.uid == uid; }),
-                                participants_.end());
-            if (was_sel) {
-              selected_uid_ = 0;
-              active_remote_stream_.clear();
-              renderer_.clear_video();
-              for (const auto& p : participants_) {
-                if (p.uid != my_uid_ && p.sharing && !p.stream_id.empty()) { select_participant(p.uid); break; }
-              }
-            }
-            mark_dirty();
-          });
-        };
-        cb.on_local_stats = [this](const LocalVideoStats& st) {
-          std::lock_guard<std::mutex> lock(stats_gate_);
-          local_stats_ = st;
-        };
-        cb.on_remote_stats = [this](const RemoteVideoStats& st) {
-          std::lock_guard<std::mutex> lock(stats_gate_);
-          remote_stats_ = st;
-        };
-        cb.on_error = [this](const std::string& msg) {
-          post_ui([this, msg] { show_notice(msg, true); });
-        };
-        cb.on_remote_frame = [this](const RawFrameI420& frame) {
-          if (paused_ || frame.stream_id != active_remote_stream_) return;
-          renderer_.upload_remote_i420(frame);
-          dirty_.store(true);
-        };
-
-        std::string err;
-        if (!volc_.join(app_id, current_room_.id, token, my_uid_,
-                        renderer_.d3d_device(), renderer_.d3d_context(), cb, err)) {
-          rtc_connecting_ = false;
-          rtc_state_ = "原生组件不可用";
-          show_notice(err, true);
-        }
-        volc_.set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
-      } else {
-        rtc_connecting_ = false;
-        rtc_state_ = "需原生插件";
-        show_notice("当前 C++ 原生端已内置火山引擎；" + provider_label(provider) + " 原生插件尚未安装，请使用火山房间或网页端。", true);
-      }
+      std::string app_id = j["appId"].is_number() ? std::to_string(j["appId"].as_int64()) : j["appId"].str();
+      std::string token = j["token"].str();
+      last_rtc_app_id_ = app_id;
+      last_rtc_token_ = token;
+      start_room_rtc(app_id, token);
       mark_dirty();
     });
   }).detach();
@@ -1177,10 +1199,12 @@ void AppUI::leave_room() {
   if (fullscreen_) on_fullscreen_toggle();
   stop_share();
   ws_.disconnect();
-  volc_.leave();
+  if (auto* rtc = active_rtc()) rtc->leave();
   std::string room_id = current_room_.id;
   std::string skey = session_key_;
   session_key_.clear();
+  last_rtc_app_id_.clear();
+  last_rtc_token_.clear();
   active_remote_stream_.clear();
   renderer_.clear_video();
   participants_.clear();
@@ -1206,8 +1230,14 @@ void AppUI::leave_room() {
 }
 
 void AppUI::open_capture_picker() {
-  if (!volc_.is_joined()) {
-    show_notice("媒体未连接，请先等待连接完成或选择火山引擎房间。", true);
+  auto rt = rtc::NativeRuntime::status(current_room_.provider);
+  if (rt.supported && !rt.available) {
+    open_native_install(current_room_.provider, false, true);
+    return;
+  }
+  auto* rtc = active_rtc();
+  if (!rtc || !rtc->is_joined()) {
+    show_notice("媒体未连接，请先等待连接完成或稍候重试。", true);
     return;
   }
   picker_res_ = config_.prefs.resolution;
@@ -1250,7 +1280,8 @@ void AppUI::refresh_sources() {
 }
 
 void AppUI::start_share(const CaptureSelection& sel) {
-  if (!volc_.is_joined() || !wgc_) {
+  rtc::IRtcProvider* rtc = active_rtc();
+  if (!rtc || !rtc->is_joined() || !wgc_) {
     show_notice("原生采集或媒体引擎未就绪。", true);
     return;
   }
@@ -1270,7 +1301,7 @@ void AppUI::start_share(const CaptureSelection& sel) {
   share_has_audio_ = (sel.audio_mode != "none");
 
   std::string err;
-  if (!volc_.start_video(tw, th, config_.prefs.fps, bitrate, config_.prefs.optimization, err)) {
+  if (!rtc->start_video(tw, th, config_.prefs.fps, bitrate, config_.prefs.optimization, err)) {
     show_notice(err, true);
     return;
   }
@@ -1278,10 +1309,10 @@ void AppUI::start_share(const CaptureSelection& sel) {
   bool ok = wgc_->start(
       sel,
       tw, th, config_.prefs.fps,
-      /* prefer_nv12 */ true,
-      [this](ID3D11Texture2D* tex, int w, int h, int64_t ts_us, bool is_nv12) {
-        bool accepted = volc_.push_d3d11_texture(tex, w, h, ts_us, is_nv12);
-        if (!accepted && volc_.needs_bgra_fallback() && wgc_) {
+      rtc->prefer_nv12_capture(),
+      [this, rtc](ID3D11Texture2D* tex, int w, int h, int64_t ts_us, bool is_nv12) {
+        bool accepted = rtc->push_d3d11_texture(tex, w, h, ts_us, is_nv12);
+        if (!accepted && rtc->needs_bgra_fallback() && wgc_) {
           wgc_->set_readback_enabled(true);
         }
         // Render local preview (both NV12 and BGRA) directly on GPU when visible and viewing self
@@ -1290,8 +1321,8 @@ void AppUI::start_share(const CaptureSelection& sel) {
           dirty_.store(true);
         }
       },
-      [this](const uint8_t* data, int stride, int w, int h, int64_t ts_us) {
-        volc_.push_bgra_frame(data, stride, w, h, ts_us);
+      [this, rtc](const uint8_t* data, int stride, int w, int h, int64_t ts_us) {
+        rtc->push_bgra_frame(data, stride, w, h, ts_us);
         if (!paused_ && selected_uid_ == my_uid_ && !IsIconic(hwnd_)) {
           renderer_.upload_local_bgra(data, stride, w, h);
           dirty_.store(true);
@@ -1306,9 +1337,12 @@ void AppUI::start_share(const CaptureSelection& sel) {
       err);
 
   if (!ok) {
-    volc_.stop_video();
+    rtc->stop_video();
     show_notice(err, true);
     return;
+  }
+  if (rtc->needs_bgra_fallback() && wgc_) {
+    wgc_->set_readback_enabled(true);
   }
 
   if (sel.audio_mode != "none") {
@@ -1319,14 +1353,14 @@ void AppUI::start_share(const CaptureSelection& sel) {
     std::string aerr;
     if (audio_.start(
             amode, pid,
-            [this](const int16_t* pcm, size_t frames, int rate, int ch) {
-              volc_.push_pcm_audio(pcm, frames, rate, ch);
+            [rtc](const int16_t* pcm, size_t frames, int rate, int ch) {
+              rtc->push_pcm_audio(pcm, frames, rate, ch);
             },
             [this](const std::string& msg) {
               post_ui([this, msg] { show_notice("音频提示：" + msg, true); });
             },
             aerr)) {
-      volc_.start_audio();
+      rtc->start_audio();
     } else {
       share_has_audio_ = false;
       show_notice("音频共享失败，已仅共享画面：" + aerr, true);
@@ -1347,9 +1381,9 @@ void AppUI::start_share(const CaptureSelection& sel) {
 
 void AppUI::stop_share() {
   audio_.stop();
-  volc_.stop_audio();
+  if (auto* rtc = active_rtc()) rtc->stop_audio();
   if (wgc_) wgc_->stop();
-  volc_.stop_video();
+  if (auto* rtc = active_rtc()) rtc->stop_video();
   if (sharing_) {
     sharing_ = false;
     if (selected_uid_ == my_uid_) {
@@ -1363,22 +1397,27 @@ void AppUI::stop_share() {
 
 void AppUI::select_participant(uint32_t uid) {
   if (selected_uid_ == uid) return;
+  rtc::IRtcProvider* rtc = active_rtc();
   if (!active_remote_stream_.empty()) {
-    volc_.subscribe_video(active_remote_stream_, false);
-    volc_.subscribe_audio(active_remote_stream_, false);
+    if (rtc) {
+      rtc->subscribe_video(active_remote_stream_, false);
+      rtc->subscribe_audio(active_remote_stream_, false);
+    }
     active_remote_stream_.clear();
   }
   selected_uid_ = uid;
   paused_ = false;
-  volc_.set_playback_volume(config_.prefs.muted ? 0 : config_.prefs.volume);
+  if (rtc) rtc->set_playback_volume(config_.prefs.muted ? 0 : config_.prefs.volume);
   renderer_.clear_video();
   if (uid != my_uid_) {
     for (const auto& p : participants_) {
       if (p.uid == uid && !p.stream_id.empty()) {
         active_remote_stream_ = p.stream_id;
-        volc_.subscribe_video(p.stream_id, true);
-        volc_.subscribe_audio(p.stream_id, true);
-        volc_.request_key_frame(p.stream_id);
+        if (rtc) {
+          rtc->subscribe_video(p.stream_id, true);
+          rtc->subscribe_audio(p.stream_id, true);
+          rtc->request_key_frame(p.stream_id);
+        }
         break;
       }
     }
@@ -1441,7 +1480,10 @@ void AppUI::renew_rtc_token() {
     auto resp = http_.post("/api/rooms/" + rid + "/token", body);
     if (resp.ok()) {
       std::string token = resp.json()["token"].str();
-      post_ui([this, token] { volc_.renew_token(token); });
+      post_ui([this, token] {
+        last_rtc_token_ = token;
+        if (auto* rtc = active_rtc()) rtc->renew_token(token);
+      });
     }
   }).detach();
 }
@@ -1461,15 +1503,16 @@ void AppUI::export_diagnostics() {
     ls = local_stats_;
     rs = remote_stats_;
   }
+  auto* rtc = active_rtc();
   json::Value rep = json::Value::object();
   rep["app"] = "Piik-RTC Native C++";
   rep["version"] = PIIK_APP_VERSION;
-  rep["volcSdk"] = volc_.sdk_version();
+  rep["sdkVersion"] = rtc ? rtc->sdk_version() : "";
   rep["memoryWorkingSetMb"] = mem_mb_;
   rep["processCpuPercent"] = cpu_pct_;
   rep["provider"] = current_room_.provider;
   rep["sharing"] = sharing_;
-  rep["encoderPath"] = ls.encoder_path.empty() ? volc_.encoder_path() : ls.encoder_path;
+  rep["encoderPath"] = ls.encoder_path.empty() ? (rtc ? rtc->encoder_path() : "—") : ls.encoder_path;
   rep["d3d11ZeroCopy"] = ls.d3d11_zero_copy;
   rep["codec"] = codec_label(ls.codec_type);
   rep["encodeTimeMs"] = ls.encode_time_ms;
@@ -1498,58 +1541,36 @@ void AppUI::check_update(bool manual) {
     mark_dirty();
   }
   std::thread([this, manual] {
-    struct Probe {
-      const char* url;
-      int timeout_ms;
-      enum Kind { Api, Manifest, Atom } kind;
-    };
-    static const Probe kRoutes[] = {
-        {"https://gh-proxy.org/https://api.github.com/repos/Nth2Miss/Piik-RTC/releases/latest", 4500, Probe::Api},
-        {"https://gh-proxy.org/https://github.com/Nth2Miss/Piik-RTC/releases/latest/download/version.json", 6000, Probe::Manifest},
-        {"https://v4.gh-proxy.org/https://github.com/Nth2Miss/Piik-RTC/releases/latest/download/version.json", 6000, Probe::Manifest},
-        {"https://gh-proxy.com/https://github.com/Nth2Miss/Piik-RTC/releases/latest/download/version.json", 6000, Probe::Manifest},
-        {"https://ghproxy.net/https://github.com/Nth2Miss/Piik-RTC/releases/latest/download/version.json", 6000, Probe::Manifest},
-        {"https://api.github.com/repos/Nth2Miss/Piik-RTC/releases/latest", 5000, Probe::Api},
-        {"https://github.com/Nth2Miss/Piik-RTC/releases/latest/download/version.json", 6000, Probe::Manifest},
-        {"https://github.com/Nth2Miss/Piik-RTC/releases.atom", 7000, Probe::Atom},
-    };
-    std::string found_tag;
-    std::string dl_url = "https://github.com/Nth2Miss/Piik-RTC/releases/latest";
-    std::string last_err;
-    for (const auto& route : kRoutes) {
-      if (shutting_down_.load()) return;
-      auto resp = http_.get_external(route.url, route.timeout_ms);
-      if (!resp.ok()) {
-        if (!resp.error.empty()) last_err = resp.error;
-        continue;
-      }
-      if (route.kind == Probe::Atom) {
-        found_tag = extract_atom_latest_tag(resp.body);
-      } else {
-        auto j = resp.json();
-        std::string raw = route.kind == Probe::Api ? j["tag_name"].str() : j["version"].str();
-        found_tag = extract_version_token(raw);
-        if (route.kind == Probe::Api && j.has("html_url") && j["html_url"].is_string()) {
-          dl_url = j["html_url"].str();
-        }
-      }
-      if (!found_tag.empty()) break;
-      last_err = "发布元数据解析失败";
-    }
+    auto res = core::Updater::check(http_, manual, shutting_down_);
     if (shutting_down_.load()) return;
-    post_ui([this, manual, found_tag, dl_url, last_err] {
-      if (found_tag.empty()) {
-        update_error_ = last_err.empty() ? "无法获取最新版本信息，请检查网络或稍后重试。" : last_err;
-        if (manual) {
+    post_ui([this, manual, res = std::move(res)] {
+      update_info_ = res;
+      bool keep_blocked = (modal_ == Modal::Update && update_kind_ == UpdateDialogKind::BlockedVersion);
+      if (res.state == "disabled") {
+        if (manual && !keep_blocked) {
+          update_latest_version_ = PIIK_APP_VERSION;
+          update_kind_ = UpdateDialogKind::Latest;
+          modal_ = Modal::Update;
+          mark_dirty();
+        }
+        return;
+      }
+      if (res.state == "error") {
+        update_error_ = res.error.empty() ? "无法获取最新版本信息，请检查网络或稍后重试。" : res.error;
+        if (manual && !keep_blocked) {
           update_kind_ = UpdateDialogKind::Error;
           modal_ = Modal::Update;
           mark_dirty();
         }
         return;
       }
-      update_latest_version_ = found_tag;
-      update_download_url_ = dl_url;
-      if (compare_semver(found_tag, PIIK_APP_VERSION) > 0) {
+      update_latest_version_ = res.latest_version;
+      update_download_url_ = res.html_url;
+      if (keep_blocked) {
+        mark_dirty();
+        return;
+      }
+      if (res.state == "available") {
         update_kind_ = UpdateDialogKind::Available;
         modal_ = Modal::Update;
         mark_dirty();
@@ -1558,6 +1579,165 @@ void AppUI::check_update(bool manual) {
         modal_ = Modal::Update;
         mark_dirty();
       }
+    });
+  }).detach();
+}
+
+void AppUI::start_update_install() {
+  if (update_busy_) return;
+  if (update_info_.release.asset_urls.empty()) {
+    open_url(update_download_url_.empty() ? "https://github.com/Nth2Miss/Piik-RTC/releases/latest" : update_download_url_);
+    modal_ = Modal::None;
+    mark_dirty();
+    return;
+  }
+  update_busy_ = true;
+  update_cancel_.store(false);
+  update_kind_ = UpdateDialogKind::Installing;
+  update_error_.clear();
+  update_progress_ = -1.0f;
+  update_progress_stage_ = "正在选择最快的下载线路…";
+  update_downloaded_bytes_ = 0;
+  update_total_bytes_ = 0;
+  update_speed_bps_ = 0.0;
+  modal_ = Modal::Update;
+  mark_dirty();
+
+  core::ReleaseInfo rel = update_info_.release;
+  std::thread([this, rel] {
+    std::wstring target_path;
+    std::string err;
+    bool ok = core::Updater::install(
+        http_, rel, update_cancel_,
+        [this](const core::UpdateProgress& p) {
+          post_ui([this, p] {
+            if (update_kind_ != UpdateDialogKind::Installing) return;
+            if (p.phase == "probing") update_progress_stage_ = "正在测速选择下载线路…";
+            else if (p.phase == "downloading") update_progress_stage_ = "正在下载新版客户端…";
+            else if (p.phase == "verifying") update_progress_stage_ = "正在校验 SHA-256 文件完整性…";
+            else if (p.phase == "starting") update_progress_stage_ = "校验通过，正在准备重启…";
+            update_progress_ = (p.percent >= 0) ? (static_cast<float>(p.percent) / 100.0f) : -1.0f;
+            update_speed_bps_ = p.bytes_per_sec;
+            mark_dirty();
+          });
+        },
+        target_path, err);
+    if (shutting_down_.load()) return;
+    post_ui([this, ok, target_path, err] {
+      update_busy_ = false;
+      if (update_cancel_.load()) {
+        update_kind_ = UpdateDialogKind::Available;
+        if (modal_ == Modal::Update) modal_ = Modal::None;
+        mark_dirty();
+        return;
+      }
+      if (!ok) {
+        update_kind_ = UpdateDialogKind::Error;
+        update_error_ = err.empty() ? "下载或校验更新包失败，请重试。" : err;
+        modal_ = Modal::Update;
+        mark_dirty();
+        return;
+      }
+      std::string launch_err;
+      if (!core::Updater::handoff_and_launch(target_path, launch_err)) {
+        update_kind_ = UpdateDialogKind::Error;
+        update_error_ = launch_err.empty() ? "无法启动新版程序，请手动运行已下载的客户端。" : launch_err;
+        modal_ = Modal::Update;
+        mark_dirty();
+        return;
+      }
+      shutdown();
+      PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+    });
+  }).detach();
+}
+
+void AppUI::open_native_install(const std::string& provider, bool auto_enter_room, bool auto_share, bool auto_start) {
+  native_provider_ = rtc::NativeRuntime::canonical_key(provider);
+  native_status_ = rtc::NativeRuntime::status(native_provider_);
+  native_enter_after_ = auto_enter_room;
+  native_share_after_ = auto_share;
+  native_stage_ = NativeInstallStage::Confirm;
+  native_error_.clear();
+  native_progress_ = -1.0f;
+  native_progress_stage_.clear();
+  native_downloaded_bytes_ = 0;
+  native_total_bytes_ = 0;
+  native_speed_bps_ = 0.0;
+  native_cancel_.store(false);
+  modal_ = Modal::NativeInstall;
+  mark_dirty();
+  if (auto_start) start_native_install();
+}
+
+void AppUI::start_native_install() {
+  if (native_stage_ == NativeInstallStage::Downloading) return;
+  native_cancel_.store(false);
+  native_stage_ = NativeInstallStage::Downloading;
+  native_error_.clear();
+  native_progress_ = 0.0f;
+  native_progress_stage_ = "正在连接官方分发节点…";
+  native_downloaded_bytes_ = 0;
+  native_total_bytes_ = 0;
+  native_speed_bps_ = 0.0;
+  modal_ = Modal::NativeInstall;
+  mark_dirty();
+
+  std::string prov = native_provider_;
+  std::thread([this, prov] {
+    std::string err;
+    bool ok = rtc::NativeRuntime::install(
+        http_, prov, native_cancel_,
+        [this](const rtc::RuntimeProgress& p) {
+          post_ui([this, p] {
+            if (modal_ != Modal::NativeInstall || native_stage_ != NativeInstallStage::Downloading) return;
+            if (p.phase == "downloading") native_progress_stage_ = "正在从官方源下载运行库…";
+            else if (p.phase == "verifying") native_progress_stage_ = "正在校验 SHA-256 完整性…";
+            else if (p.phase == "extracting") native_progress_stage_ = "正在提取所需 64 位组件…";
+            else if (p.phase == "done") native_progress_stage_ = "安装完成";
+            native_progress_ = (p.percent >= 0) ? (static_cast<float>(p.percent) / 100.0f) : -1.0f;
+            native_downloaded_bytes_ = static_cast<uint64_t>(std::max<int64_t>(0, p.received));
+            native_total_bytes_ = static_cast<uint64_t>(std::max<int64_t>(0, p.total));
+            native_speed_bps_ = p.bytes_per_sec;
+            mark_dirty();
+          });
+        },
+        err);
+    if (shutting_down_.load()) return;
+    post_ui([this, prov, ok, err] {
+      if (native_cancel_.load()) {
+        modal_ = Modal::None;
+        native_stage_ = NativeInstallStage::Confirm;
+        mark_dirty();
+        return;
+      }
+      if (!ok) {
+        native_stage_ = NativeInstallStage::Error;
+        native_error_ = err.empty() ? "组件下载或解压失败，请检查网络后重试。" : err;
+        modal_ = Modal::NativeInstall;
+        mark_dirty();
+        return;
+      }
+      native_status_ = rtc::NativeRuntime::status(prov);
+      modal_ = Modal::None;
+      show_notice(native_status_.title + " 已就绪。");
+      if (native_enter_after_ && native_has_pending_room_) {
+        Room next = native_pending_room_;
+        native_has_pending_room_ = false;
+        native_enter_after_ = false;
+        join_room(next);
+      } else if (view_ == View::Room && rtc::NativeRuntime::canonical_key(current_room_.provider) == prov) {
+        if (auto* rtc = active_rtc()) {
+          if (!rtc->is_joined() && !last_rtc_app_id_.empty() && !last_rtc_token_.empty()) {
+            start_room_rtc();
+          }
+        }
+        if (native_share_after_) {
+          native_share_after_ = false;
+          open_capture_picker();
+        }
+      }
+      mark_dirty();
     });
   }).detach();
 }
@@ -2563,20 +2743,20 @@ void AppUI::draw_room() {
     bx -= 8.0f;
     draw_slider(D2D1::RectF(bx - 68, pby + 6, bx, pby + 26), config_.prefs.volume, 0, 100, [this](int v) {
       config_.prefs.volume = v;
-      volc_.set_playback_volume((paused_ || config_.prefs.muted) ? 0 : v);
+      if (auto* rtc = active_rtc()) rtc->set_playback_volume((paused_ || config_.prefs.muted) ? 0 : v);
       config_.save();
       mark_dirty();
     }, true);
     bx -= 76.0f;
     pbtn(config_.prefs.muted ? Icon::SpeakerOff : Icon::Speaker, config_.prefs.muted, false, [this] {
       config_.prefs.muted = !config_.prefs.muted;
-      volc_.set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
+      if (auto* rtc = active_rtc()) rtc->set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
       config_.save();
       mark_dirty();
     });
     pbtn(paused_ ? Icon::Play : Icon::Pause, paused_, !renderer_.has_video(), [this] {
       paused_ = !paused_;
-      volc_.set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
+      if (auto* rtc = active_rtc()) rtc->set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
       mark_dirty();
     });
     return;
@@ -2740,7 +2920,7 @@ void AppUI::draw_room() {
     float vol_w = tight_pb ? 40.0f : 68.0f;
     draw_slider(D2D1::RectF(bx - vol_w, pby + 6, bx, pby + btn_sz - 6), config_.prefs.volume, 0, 100, [this](int v) {
       config_.prefs.volume = v;
-      volc_.set_playback_volume((paused_ || config_.prefs.muted) ? 0 : v);
+      if (auto* rtc = active_rtc()) rtc->set_playback_volume((paused_ || config_.prefs.muted) ? 0 : v);
       config_.save();
       mark_dirty();
     }, true);
@@ -2748,13 +2928,13 @@ void AppUI::draw_room() {
   }
   pbtn(config_.prefs.muted ? Icon::SpeakerOff : Icon::Speaker, config_.prefs.muted, false, config_.prefs.muted ? "取消静音" : "静音", [this] {
     config_.prefs.muted = !config_.prefs.muted;
-    volc_.set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
+    if (auto* rtc = active_rtc()) rtc->set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
     config_.save();
     mark_dirty();
   });
   pbtn(paused_ ? Icon::Play : Icon::Pause, paused_, !renderer_.has_video(), paused_ ? "播放" : "暂停本机播放", [this] {
     paused_ = !paused_;
-    volc_.set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
+    if (auto* rtc = active_rtc()) rtc->set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
     mark_dirty();
   });
 
@@ -3058,7 +3238,7 @@ void AppUI::draw_modal_settings() {
   bool is_zego = (current_room_.provider == "zego");
   float W = renderer_.width(), H = renderer_.height();
   float cw = std::min(820.0f, W - 28.0f);
-  float natural_ch = (settings_tab_ == 1) ? 524.0f : (settings_details_open_ ? 748.0f : 374.0f);
+  float natural_ch = (settings_tab_ == 1) ? 524.0f : (settings_details_open_ ? (is_zego ? 884.0f : 860.0f) : 520.0f);
   float ch = std::min(H - 28.0f, natural_ch);
   D2D1_RECT_F card{(W - cw) * 0.5f, (H - ch) * 0.5f, (W + cw) * 0.5f, (H + ch) * 0.5f};
   draw_modal_backdrop(card);
@@ -3073,7 +3253,7 @@ void AppUI::draw_modal_settings() {
 
   float content_h = 0.0f;
   if (settings_tab_ == 0) {
-    content_h = settings_details_open_ ? 580.0f : 226.0f;
+    content_h = settings_details_open_ ? (is_zego ? 734.0f : 710.0f) : 376.0f;
   } else {
     content_h = 376.0f;
   }
@@ -3226,6 +3406,36 @@ void AppUI::draw_modal_settings() {
         draw_chip(cr, fl, draft_prefs_.fit == fv, !hit_ok(cr), [this, fv] { draft_prefs_.fit = fv; config_.prefs.fit = fv; config_.save(); mark_dirty(); });
         x += 106.0f;
       }
+      y += 50.0f;
+    }
+
+    // Native RTC components strip (.sw-native-components)
+    renderer_.draw_line(px, y, pr, y, t.line, 1.0f);
+    y += 16.0f;
+    renderer_.draw_text("原生共享组件", D2D1::RectF(px, y, px + 140, y + 18), t.muted, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    renderer_.draw_text("按需从官方源下载并校验 SHA-256，仅保留所需 64 位核心库", D2D1::RectF(px + 130, y, pr, y + 18), t.muted, 11.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Right);
+    y += 26.0f;
+    const char* rt_keys[3] = {"volc", "agora", "zego"};
+    float nw = (pr - px - 24.0f) / 3.0f;
+    for (int i = 0; i < 3; ++i) {
+      auto st = rtc::NativeRuntime::status(rt_keys[i]);
+      D2D1_RECT_F cr{px + i * (nw + 12.0f), y, px + i * (nw + 12.0f) + nw, y + 86.0f};
+      renderer_.fill_round(cr, 14.0f, t.wall);
+      renderer_.stroke_round(cr, 14.0f, st.available ? mix(t.live, t.line, 0.5f) : t.line, 1.0f);
+      renderer_.draw_text(st.title, D2D1::RectF(cr.left + 12, cr.top + 10, cr.right - 68, cr.top + 30), t.ink, 13.0f, DWRITE_FONT_WEIGHT_BOLD);
+      D2D1_RECT_F badge{cr.right - 64, cr.top + 11, cr.right - 12, cr.top + 29};
+      D2D1_COLOR_F bcol = st.available ? t.live : t.muted;
+      renderer_.fill_round(badge, 9.0f, D2D1::ColorF(bcol.r, bcol.g, bcol.b, 0.14f));
+      renderer_.draw_text(st.available ? "已就绪" : "未安装", badge, bcol, 10.5f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Center);
+      std::string ver = st.installed_version.empty() ? st.version : st.installed_version;
+      std::string meta = "v" + ver + " · " + st.size_hint;
+      renderer_.draw_text(meta, D2D1::RectF(cr.left + 12, cr.top + 31, cr.right - 12, cr.top + 48), t.muted, 11.0f);
+      D2D1_RECT_F btn_r{cr.left + 12, cr.top + 52, cr.right - 12, cr.top + 78};
+      if (hit_ok(btn_r)) {
+        draw_button(btn_r, st.available ? "重新安装" : "下载安装", st.available ? Icon::Refresh : Icon::Download,
+                    !st.available, false, false, false,
+                    [this, key = std::string(rt_keys[i])] { open_native_install(key, false, false, true); }, true, true);
+      }
     }
   } else {
     // 声音 tab (exact SharingSettings.tsx + src/app.tsx line 365)
@@ -3247,7 +3457,7 @@ void AppUI::draw_modal_settings() {
     draw_slider(D2D1::RectF(px + 30.0f, y + 2.0f, pr - 76.0f, y + 30.0f), draft_prefs_.volume, 0, 100, [this](int v) {
       draft_prefs_.volume = v;
       config_.prefs.volume = v;
-      volc_.set_playback_volume((paused_ || draft_prefs_.muted) ? 0 : v);
+      if (auto* rtc = active_rtc()) rtc->set_playback_volume((paused_ || draft_prefs_.muted) ? 0 : v);
       mark_dirty();
     }, false);
     renderer_.draw_text(std::to_string(draft_prefs_.volume) + "%", D2D1::RectF(pr - 66.0f, y, pr, y + 32.0f), t.ink, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Right, true, true, true);
@@ -3256,7 +3466,7 @@ void AppUI::draw_modal_settings() {
     draw_switch_item(D2D1::RectF(px, y, px + 220, y + 36), "静音观看", draft_prefs_.muted, [this] {
       draft_prefs_.muted = !draft_prefs_.muted;
       config_.prefs.muted = draft_prefs_.muted;
-      volc_.set_playback_volume((paused_ || draft_prefs_.muted) ? 0 : draft_prefs_.volume);
+      if (auto* rtc = active_rtc()) rtc->set_playback_volume((paused_ || draft_prefs_.muted) ? 0 : draft_prefs_.volume);
       mark_dirty();
     });
   }
@@ -3276,7 +3486,7 @@ void AppUI::draw_modal_settings() {
     config_.prefs.volume = draft_prefs_.volume;
     config_.prefs.muted = draft_prefs_.muted;
     config_.prefs.fit = draft_prefs_.fit;
-    volc_.set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
+    if (auto* rtc = active_rtc()) rtc->set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
     config_.save();
     mark_dirty();
   }, true);
@@ -3284,7 +3494,7 @@ void AppUI::draw_modal_settings() {
   draw_button(D2D1::RectF(pr - 118, card.bottom - 58, pr, card.bottom - 14), "保存设置", Icon::Check, true, false, false, false, [this] {
     config_.prefs = draft_prefs_;
     config_.save();
-    volc_.set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
+    if (auto* rtc = active_rtc()) rtc->set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
     modal_ = Modal::None;
     mark_dirty();
   }, true);
@@ -3605,7 +3815,8 @@ void AppUI::draw_modal_connection() {
   kv(c1.left, col_w, c1.top + 134, "编码格式", codec_label(ls.codec_type));
   kv(c1.left, col_w, c1.top + 162, "编码耗时", ls.encode_time_ms > 0 ? std::to_string(ls.encode_time_ms) + " ms" : "—");
   kv(c1.left, col_w, c1.top + 190, "发送码率", util::format_bitrate(ls.send_bitrate));
-  std::string path_lbl = !sharing_ && ls.width == 0 ? "当前没有共享画面。" : (ls.d3d11_zero_copy ? "D3D11 显存直通（硬编）" : volc_.encoder_path());
+  auto* rtc = active_rtc();
+  std::string path_lbl = !sharing_ && ls.width == 0 ? "当前没有共享画面。" : (ls.d3d11_zero_copy ? "D3D11 显存直通（硬编）" : (rtc ? rtc->encoder_path() : "—"));
   renderer_.draw_text(path_lbl, D2D1::RectF(c1.left + 14, c1.top + 228, c1.right - 14, c1.top + 264), ls.d3d11_zero_copy ? t.live : t.muted, 11.5f, DWRITE_FONT_WEIGHT_MEDIUM, TextAlign::Left, false);
 
   // Card 2: Remote watch
@@ -3766,43 +3977,101 @@ void AppUI::draw_modal_remove() {
   draw_button(D2D1::RectF(pr - 114, card.bottom - 60, pr, card.bottom - 18), "确认关闭", Icon::Stop, false, true, false, busy_.load(), [this] { remove_room(removing_room_); }, true);
 }
 
+void AppUI::draw_progress_bar(const D2D1_RECT_F& r, float progress) {
+  const Theme& t = theme();
+  renderer_.fill_round(r, (r.bottom - r.top) * 0.5f, t.wall);
+  renderer_.stroke_round(r, (r.bottom - r.top) * 0.5f, t.line, 1.0f);
+  float w = r.right - r.left;
+  float h = r.bottom - r.top;
+  if (progress >= 0.0f) {
+    float p = std::clamp(progress, 0.0f, 1.0f);
+    if (p > 0.005f) {
+      D2D1_RECT_F fill{r.left, r.top, r.left + std::max(h, w * p), r.bottom};
+      renderer_.fill_round(fill, h * 0.5f, t.live);
+    }
+  } else {
+    float t_phase = std::fmod(static_cast<float>(util::now_ms() % 1400) / 1400.0f, 1.0f);
+    float seg_w = w * 0.28f;
+    float x0 = r.left + (w + seg_w) * t_phase - seg_w;
+    D2D1_RECT_F fill{std::max(r.left, x0), r.top, std::min(r.right, x0 + seg_w), r.bottom};
+    if (fill.right > fill.left + 2.0f) renderer_.fill_round(fill, h * 0.5f, t.action);
+    mark_dirty();
+  }
+}
+
 void AppUI::draw_modal_update() {
   const Theme& t = theme();
   float W = renderer_.width(), H = renderer_.height();
-  float cw = std::min(460.0f, W - 28.0f);
-  float ch = update_kind_ == UpdateDialogKind::Checking ? 168.0f : 244.0f;
+  float cw = std::min(480.0f, W - 28.0f);
+  float ch = update_kind_ == UpdateDialogKind::Checking ? 168.0f : (update_kind_ == UpdateDialogKind::Installing ? 268.0f : 254.0f);
   D2D1_RECT_F card{(W - cw) * 0.5f, (H - ch) * 0.5f, (W + cw) * 0.5f, (H + ch) * 0.5f};
   draw_modal_backdrop(card);
 
   float px = card.left + 26, pr = card.right - 26;
-  std::string title = update_kind_ == UpdateDialogKind::Available ? ("发现新版本 v" + update_latest_version_) : "检查更新";
+  std::string title = update_kind_ == UpdateDialogKind::Available
+                          ? ("发现新版本 v" + update_latest_version_)
+                          : (update_kind_ == UpdateDialogKind::BlockedVersion
+                                 ? "需要升级客户端"
+                                 : (update_kind_ == UpdateDialogKind::Installing ? ("正在更新至 v" + update_latest_version_) : "检查更新"));
   renderer_.draw_text(title, D2D1::RectF(px, card.top + 22, pr - 44, card.top + 54), t.ink, 20.0f, DWRITE_FONT_WEIGHT_BOLD);
-  draw_icon_btn(D2D1::RectF(pr - 36, card.top + 22, pr, card.top + 58), Icon::Close, false, false, [this] { modal_ = Modal::None; mark_dirty(); });
+  draw_icon_btn(D2D1::RectF(pr - 36, card.top + 22, pr, card.top + 58), Icon::Close, false, false, [this] {
+    if (update_kind_ == UpdateDialogKind::Installing) {
+      update_cancel_.store(true);
+      update_busy_ = false;
+    }
+    modal_ = Modal::None;
+    mark_dirty();
+  });
 
   if (update_kind_ == UpdateDialogKind::Checking) {
     renderer_.draw_text("正在检查更新…", D2D1::RectF(px, card.top + 78, pr, card.top + 114), t.muted, 13.5f);
     return;
   }
 
-  // .sw-native-gate-head (48x48 rounded icon + badge + heading)
-  bool is_err = (update_kind_ == UpdateDialogKind::Error);
-  D2D1_COLOR_F tone = is_err ? t.danger : t.live;
+  bool is_err = (update_kind_ == UpdateDialogKind::Error || update_kind_ == UpdateDialogKind::BlockedVersion);
+  D2D1_COLOR_F tone = is_err ? (update_kind_ == UpdateDialogKind::BlockedVersion ? t.action : t.danger) : t.live;
   D2D1_RECT_F icon_r{px, card.top + 68, px + 48, card.top + 116};
   renderer_.fill_round(icon_r, 14.0f, mix(tone, t.wall2, 0.14f));
-  renderer_.draw_icon(is_err ? Icon::Alert : Icon::Download, icon_r.left + 24, icon_r.top + 24, 22.0f, tone, 2.0f);
+  renderer_.draw_icon(update_kind_ == UpdateDialogKind::Error ? Icon::Alert : Icon::Download, icon_r.left + 24, icon_r.top + 24, 22.0f, tone, 2.0f);
 
   D2D1_RECT_F badge{icon_r.right + 14, card.top + 68, icon_r.right + 78, card.top + 86};
   renderer_.fill_round(badge, 9.0f, D2D1::ColorF(tone.r, tone.g, tone.b, 0.16f));
   renderer_.draw_text("应用更新", badge, tone, 10.5f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Center);
 
-  std::string heading = is_err ? "检查更新失败" : (update_kind_ == UpdateDialogKind::Available ? "有新版本可用" : "当前已是最新版本");
+  std::string heading = update_kind_ == UpdateDialogKind::Error
+                            ? "更新失败"
+                            : (update_kind_ == UpdateDialogKind::BlockedVersion
+                                   ? ("房间需要 v" + update_blocked_min_ + "+")
+                                   : (update_kind_ == UpdateDialogKind::Installing
+                                          ? (update_progress_stage_.empty() ? "正在下载更新…" : update_progress_stage_)
+                                          : (update_kind_ == UpdateDialogKind::Available ? "有新版本可用" : "当前已是最新版本")));
   renderer_.draw_text(heading, D2D1::RectF(icon_r.right + 14, card.top + 90, pr, card.top + 118), t.ink, 16.0f, DWRITE_FONT_WEIGHT_BOLD);
 
+  if (update_kind_ == UpdateDialogKind::Installing) {
+    draw_progress_bar(D2D1::RectF(px, card.top + 136, pr, card.top + 146), update_progress_);
+    std::string stat = update_progress_ >= 0.0f ? (std::to_string(static_cast<int>(std::round(update_progress_ * 100.0f))) + "%") : "测速中…";
+    if (update_speed_bps_ > 1024.0) {
+      char buf[64];
+      std::snprintf(buf, sizeof(buf), " · %.1f MB/s", update_speed_bps_ / (1024.0 * 1024.0));
+      stat += buf;
+    }
+    renderer_.draw_text(stat, D2D1::RectF(px, card.top + 154, pr, card.top + 178), t.muted, 12.0f);
+    draw_button(D2D1::RectF(pr - 110, card.bottom - 60, pr, card.bottom - 18), "取消更新", Icon::Close, false, false, false, false, [this] {
+      update_cancel_.store(true);
+      update_busy_ = false;
+      modal_ = Modal::None;
+      mark_dirty();
+    }, true);
+    return;
+  }
+
   std::string body;
-  if (is_err) {
-    body = update_error_.empty() ? "无法获取更新信息，请检查网络后重试。" : update_error_;
+  if (update_kind_ == UpdateDialogKind::Error) {
+    body = update_error_.empty() ? "无法获取或校验更新包，请检查网络后重试。" : update_error_;
+  } else if (update_kind_ == UpdateDialogKind::BlockedVersion) {
+    body = "房间「" + update_blocked_room_ + "」要求 Piik-RTC v" + update_blocked_min_ + " 或更高版本，当前版本为 v" PIIK_APP_VERSION "。";
   } else if (update_kind_ == UpdateDialogKind::Available) {
-    body = "当前版本 v" PIIK_APP_VERSION "，最新版本 v" + update_latest_version_ + "。可前往 GitHub Releases 下载最新版本。";
+    body = "当前版本 v" PIIK_APP_VERSION "，最新版本 v" + update_latest_version_ + "。点击立即更新将自动优先镜像线路下载、校验 SHA-256 并重启替换旧版。";
   } else {
     body = "当前版本 v" PIIK_APP_VERSION "，无需更新。";
   }
@@ -3810,15 +4079,114 @@ void AppUI::draw_modal_update() {
 
   if (update_kind_ == UpdateDialogKind::Latest) {
     draw_button(D2D1::RectF(pr - 102, card.bottom - 60, pr, card.bottom - 18), "关闭", Icon::Close, false, false, false, false, [this] { modal_ = Modal::None; mark_dirty(); }, true);
-  } else if (is_err) {
+  } else if (update_kind_ == UpdateDialogKind::Error) {
     draw_button(D2D1::RectF(pr - 224, card.bottom - 60, pr - 124, card.bottom - 18), "关闭", Icon::Close, false, false, false, false, [this] { modal_ = Modal::None; mark_dirty(); }, true);
-    draw_button(D2D1::RectF(pr - 114, card.bottom - 60, pr, card.bottom - 18), "重试检查", Icon::Refresh, true, false, false, false, [this] { check_update(true); }, true);
+    if (!update_info_.release.asset_urls.empty()) {
+      draw_button(D2D1::RectF(pr - 114, card.bottom - 60, pr, card.bottom - 18), "重试下载", Icon::Refresh, true, false, false, false, [this] { start_update_install(); }, true);
+    } else {
+      draw_button(D2D1::RectF(pr - 114, card.bottom - 60, pr, card.bottom - 18), "重试检查", Icon::Refresh, true, false, false, false, [this] { check_update(true); }, true);
+    }
+  } else if (update_kind_ == UpdateDialogKind::BlockedVersion) {
+    draw_button(D2D1::RectF(pr - 234, card.bottom - 60, pr - 124, card.bottom - 18), "暂不更新", Icon::Close, false, false, false, false, [this] { modal_ = Modal::None; mark_dirty(); }, true);
+    if (update_info_.state == "available" && !update_info_.release.asset_urls.empty()) {
+      draw_button(D2D1::RectF(pr - 114, card.bottom - 60, pr, card.bottom - 18), "立即更新", Icon::Download, true, false, false, false, [this] { start_update_install(); }, true);
+    } else {
+      draw_button(D2D1::RectF(pr - 114, card.bottom - 60, pr, card.bottom - 18), "前往下载", Icon::Download, true, false, false, false, [this] {
+        open_url(update_download_url_.empty() ? "https://github.com/Nth2Miss/Piik-RTC/releases/latest" : update_download_url_);
+        modal_ = Modal::None;
+        mark_dirty();
+      }, true);
+    }
   } else if (update_kind_ == UpdateDialogKind::Available) {
     draw_button(D2D1::RectF(pr - 234, card.bottom - 60, pr - 124, card.bottom - 18), "稍后更新", Icon::Close, false, false, false, false, [this] { modal_ = Modal::None; mark_dirty(); }, true);
-    draw_button(D2D1::RectF(pr - 114, card.bottom - 60, pr, card.bottom - 18), "前往下载", Icon::Download, true, false, false, false, [this] {
-      open_url(update_download_url_.empty() ? "https://github.com/Nth2Miss/Piik-RTC/releases/latest" : update_download_url_);
+    draw_button(D2D1::RectF(pr - 114, card.bottom - 60, pr, card.bottom - 18), "立即更新", Icon::Download, true, false, false, false, [this] { start_update_install(); }, true);
+  }
+}
+
+void AppUI::draw_modal_native_install() {
+  const Theme& t = theme();
+  const rtc::RuntimeSpec* spec = rtc::NativeRuntime::spec_for(native_provider_);
+  std::string title_lbl = spec ? spec->title : "原生共享组件";
+  std::string size_lbl = spec ? spec->size_hint : "";
+
+  float W = renderer_.width(), H = renderer_.height();
+  float cw = std::min(480.0f, W - 28.0f);
+  float ch = 264.0f;
+  D2D1_RECT_F card{(W - cw) * 0.5f, (H - ch) * 0.5f, (W + cw) * 0.5f, (H + ch) * 0.5f};
+  draw_modal_backdrop(card);
+
+  float px = card.left + 26, pr = card.right - 26;
+  renderer_.draw_text("原生运行时安装", D2D1::RectF(px, card.top + 22, pr - 44, card.top + 54), t.ink, 20.0f, DWRITE_FONT_WEIGHT_BOLD);
+  draw_icon_btn(D2D1::RectF(pr - 36, card.top + 22, pr, card.top + 58), Icon::Close, false, false, [this] {
+    if (native_stage_ == NativeInstallStage::Downloading) native_cancel_.store(true);
+    native_has_pending_room_ = false;
+    modal_ = Modal::None;
+    mark_dirty();
+  });
+
+  bool is_err = (native_stage_ == NativeInstallStage::Error);
+  D2D1_COLOR_F tone = is_err ? t.danger : t.action;
+  D2D1_RECT_F icon_r{px, card.top + 68, px + 48, card.top + 116};
+  renderer_.fill_round(icon_r, 14.0f, mix(tone, t.wall2, 0.14f));
+  renderer_.draw_icon(is_err ? Icon::Alert : Icon::Download, icon_r.left + 24, icon_r.top + 24, 22.0f, tone, 2.0f);
+
+  D2D1_RECT_F badge{icon_r.right + 14, card.top + 68, icon_r.right + 80, card.top + 86};
+  renderer_.fill_round(badge, 9.0f, D2D1::ColorF(tone.r, tone.g, tone.b, 0.16f));
+  renderer_.draw_text("按需组件", badge, tone, 10.5f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Center);
+
+  std::string heading = is_err ? (title_lbl + "安装失败")
+                               : (native_stage_ == NativeInstallStage::Downloading
+                                      ? (native_progress_stage_.empty() ? ("正在安装" + title_lbl) : native_progress_stage_)
+                                      : ("需要下载" + title_lbl));
+  renderer_.draw_text(heading, D2D1::RectF(icon_r.right + 14, card.top + 90, pr, card.top + 118), t.ink, 16.0f, DWRITE_FONT_WEIGHT_BOLD);
+
+  if (native_stage_ == NativeInstallStage::Downloading) {
+    draw_progress_bar(D2D1::RectF(px, card.top + 136, pr, card.top + 146), native_progress_);
+    std::string stat = native_progress_ >= 0.0f ? (std::to_string(static_cast<int>(std::round(native_progress_ * 100.0f))) + "%") : "准备中…";
+    if (native_total_bytes_ > 0) {
+      char buf[96];
+      std::snprintf(buf, sizeof(buf), " · %.1f / %.1f MB",
+                    static_cast<double>(native_downloaded_bytes_) / (1024.0 * 1024.0),
+                    static_cast<double>(native_total_bytes_) / (1024.0 * 1024.0));
+      stat += buf;
+    }
+    if (native_speed_bps_ > 1024.0) {
+      char sbuf[48];
+      std::snprintf(sbuf, sizeof(sbuf), " · %.1f MB/s", native_speed_bps_ / (1024.0 * 1024.0));
+      stat += sbuf;
+    }
+    renderer_.draw_text(stat, D2D1::RectF(px, card.top + 154, pr, card.top + 178), t.muted, 12.0f);
+    draw_button(D2D1::RectF(pr - 102, card.bottom - 60, pr, card.bottom - 18), "取消", Icon::Close, false, false, false, false, [this] {
+      native_cancel_.store(true);
       modal_ = Modal::None;
       mark_dirty();
+    }, true);
+    return;
+  }
+
+  std::string body = is_err
+                         ? (native_error_.empty() ? "无法下载或校验原生组件，请检查网络后重试。" : native_error_)
+                         : ("使用「" + provider_label(native_provider_) + "」桌面硬件加速需要先从官方源下载运行时（" +
+                            size_lbl + "），校验 SHA-256 后仅提取所需 64 位核心库至 LocalAppData\\PiikRTC。");
+  renderer_.draw_text(body, D2D1::RectF(px, card.top + 130, pr, card.bottom - 72), t.muted, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, false);
+
+  if (is_err) {
+    draw_button(D2D1::RectF(pr - 224, card.bottom - 60, pr - 124, card.bottom - 18), "取消", Icon::Close, false, false, false, false, [this] {
+      native_has_pending_room_ = false;
+      modal_ = Modal::None;
+      mark_dirty();
+    }, true);
+    draw_button(D2D1::RectF(pr - 114, card.bottom - 60, pr, card.bottom - 18), "重试安装", Icon::Refresh, true, false, false, false, [this] {
+      start_native_install();
+    }, true);
+  } else {
+    draw_button(D2D1::RectF(pr - 246, card.bottom - 60, pr - 144, card.bottom - 18), "暂不安装", Icon::Close, false, false, false, false, [this] {
+      native_has_pending_room_ = false;
+      modal_ = Modal::None;
+      mark_dirty();
+    }, true);
+    draw_button(D2D1::RectF(pr - 134, card.bottom - 60, pr, card.bottom - 18), "立即下载安装", Icon::Download, true, false, false, false, [this] {
+      start_native_install();
     }, true);
   }
 }
@@ -3854,6 +4222,7 @@ void AppUI::render() {
     case Modal::Help: draw_modal_help(); break;
     case Modal::RemoveRoom: draw_modal_remove(); break;
     case Modal::Update: draw_modal_update(); break;
+    case Modal::NativeInstall: draw_modal_native_install(); break;
     default: break;
   }
   renderer_.pop_transform();
@@ -3996,7 +4365,16 @@ void AppUI::on_key_down(WPARAM key) {
   if (key == VK_ESCAPE) {
     if (modal_ != Modal::None) {
       if (picker_filter_dropdown_open_) picker_filter_dropdown_open_ = false;
-      else modal_ = Modal::None;
+      else {
+        if (modal_ == Modal::Update && update_kind_ == UpdateDialogKind::Installing) {
+          update_cancel_.store(true);
+          update_busy_ = false;
+        }
+        if (modal_ == Modal::NativeInstall && native_stage_ == NativeInstallStage::Downloading) {
+          native_cancel_.store(true);
+        }
+        modal_ = Modal::None;
+      }
       focused_input_.clear();
       focused_select_all_ = false;
       mark_dirty();

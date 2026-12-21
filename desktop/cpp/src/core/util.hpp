@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <bcrypt.h>
 #include <psapi.h>
 #include <wincrypt.h>
 #include <shlobj.h>
@@ -83,13 +84,113 @@ inline std::wstring data_directory() {
   return dir;
 }
 
+inline std::wstring exe_path() {
+  std::wstring buf(MAX_PATH, L'\0');
+  for (;;) {
+    DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    if (len == 0) return L"";
+    if (len < buf.size() - 1) {
+      buf.resize(len);
+      return buf;
+    }
+    buf.resize(buf.size() * 2);
+    if (buf.size() > 32768) return L"";
+  }
+}
+
 inline std::wstring exe_directory() {
-  wchar_t path[MAX_PATH]{};
-  DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-  if (len == 0) return L".";
-  std::wstring full(path, len);
+  std::wstring full = exe_path();
+  if (full.empty()) return L".";
   size_t pos = full.find_last_of(L"\\/");
   return pos == std::wstring::npos ? L"." : full.substr(0, pos);
+}
+
+inline std::string sha256_file(const std::wstring& path) {
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return {};
+
+  BCRYPT_ALG_HANDLE alg = nullptr;
+  BCRYPT_HASH_HANDLE hash = nullptr;
+  std::string hex;
+  if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) {
+    DWORD obj_len = 0, data_len = 0, hash_len = 0;
+    BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&obj_len), sizeof(obj_len), &data_len, 0);
+    BCryptGetProperty(alg, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hash_len), sizeof(hash_len), &data_len, 0);
+    std::vector<uint8_t> obj(obj_len);
+    std::vector<uint8_t> digest(hash_len);
+    if (obj_len > 0 && hash_len == 32 &&
+        BCryptCreateHash(alg, &hash, obj.data(), obj_len, nullptr, 0, 0) == 0) {
+      std::vector<uint8_t> buf(65536);
+      DWORD read = 0;
+      bool ok = true;
+      while (ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &read, nullptr)) {
+        if (read == 0) break;
+        if (BCryptHashData(hash, buf.data(), read, 0) != 0) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok && BCryptFinishHash(hash, digest.data(), hash_len, 0) == 0) {
+        static const char kHex[] = "0123456789abcdef";
+        hex.reserve(64);
+        for (uint8_t b : digest) {
+          hex.push_back(kHex[b >> 4]);
+          hex.push_back(kHex[b & 0x0F]);
+        }
+      }
+      BCryptDestroyHash(hash);
+    }
+    BCryptCloseAlgorithmProvider(alg, 0);
+  }
+  CloseHandle(h);
+  return hex;
+}
+
+inline void delete_directory_recursive(const std::wstring& dir) {
+  if (dir.empty()) return;
+  WIN32_FIND_DATAW fd{};
+  HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+  if (h != INVALID_HANDLE_VALUE) {
+    do {
+      if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+      std::wstring child = dir + L"\\" + fd.cFileName;
+      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        delete_directory_recursive(child);
+      } else {
+        SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_NORMAL);
+        DeleteFileW(child.c_str());
+      }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+  }
+  RemoveDirectoryW(dir.c_str());
+}
+
+inline void parse_semver(const std::string& raw, int out[3]) {
+  out[0] = out[1] = out[2] = 0;
+  std::string s = trim(raw);
+  if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) s.erase(s.begin());
+  int idx = 0;
+  for (size_t i = 0; i < s.size() && idx < 3; ++i) {
+    if (s[i] >= '0' && s[i] <= '9') {
+      out[idx] = out[idx] * 10 + (s[i] - '0');
+    } else if (s[i] == '.') {
+      ++idx;
+    } else {
+      break;
+    }
+  }
+}
+
+inline int compare_semver(const std::string& a, const std::string& b) {
+  int va[3]{}, vb[3]{};
+  parse_semver(a, va);
+  parse_semver(b, vb);
+  for (int i = 0; i < 3; ++i) {
+    if (va[i] != vb[i]) return va[i] > vb[i] ? 1 : -1;
+  }
+  return 0;
 }
 
 inline bool file_exists(const std::wstring& path) {

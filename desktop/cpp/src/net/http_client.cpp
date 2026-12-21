@@ -1,6 +1,8 @@
 #include "http_client.hpp"
 #include <windows.h>
 #include <winhttp.h>
+#include <algorithm>
+#include <chrono>
 #include <vector>
 #include "core/config.hpp"
 #include "core/util.hpp"
@@ -234,6 +236,8 @@ HttpResponse HttpClient::get_external(const std::string& url, int timeout_ms) {
                                      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
   if (!req) { WinHttpCloseHandle(conn); resp.error = "请求创建失败。"; return resp; }
   WinHttpSetTimeouts(req, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+  DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+  WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
   DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
   WinHttpSetOption(req, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
   const wchar_t* headers = L"Accept: application/vnd.github+json, application/json\r\nUser-Agent: Piik-RTC-Native\r\n";
@@ -272,6 +276,192 @@ HttpResponse HttpClient::get_external(const std::string& url, int timeout_ms) {
   WinHttpCloseHandle(req);
   WinHttpCloseHandle(conn);
   return resp;
+}
+
+bool HttpClient::probe_download(const std::string& url, int64_t& content_length, double& speed_bps, int timeout_ms) {
+  content_length = -1;
+  speed_bps = 0.0;
+  if (!session_) return false;
+  bool https = true;
+  std::string host, path;
+  int port = 443;
+  if (!util::parse_url(url, https, host, port, path)) return false;
+
+  HINTERNET conn = WinHttpConnect(static_cast<HINTERNET>(session_), util::to_wide(host).c_str(), static_cast<INTERNET_PORT>(port), 0);
+  if (!conn) return false;
+  HINTERNET req = WinHttpOpenRequest(conn, L"GET", util::to_wide(path).c_str(), nullptr,
+                                     WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
+  if (!req) { WinHttpCloseHandle(conn); return false; }
+
+  WinHttpSetTimeouts(req, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+  DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+  WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
+  const wchar_t* headers = L"Range: bytes=0-262143\r\nUser-Agent: Piik-RTC-Native\r\n";
+
+  bool ok = false;
+  if (WinHttpSendRequest(req, headers, static_cast<DWORD>(wcslen(headers)), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+      WinHttpReceiveResponse(req, nullptr)) {
+    DWORD status = 0, sz = sizeof(status);
+    WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
+    if (status >= 200 && status < 300) {
+      wchar_t cr_buf[128]{};
+      DWORD cr_sz = sizeof(cr_buf);
+      if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_HEADER_NAME_BY_INDEX, cr_buf, &cr_sz, WINHTTP_NO_HEADER_INDEX)) {
+        std::string cr = util::to_utf8(cr_buf);
+        size_t slash = cr.rfind('/');
+        if (slash != std::string::npos) {
+          int64_t len = std::atoll(cr.c_str() + slash + 1);
+          if (len > 0) content_length = len;
+        }
+      }
+      if (content_length < 0) {
+        wchar_t cl_buf[64]{};
+        DWORD cl_sz = sizeof(cl_buf);
+        if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, cl_buf, &cl_sz, WINHTTP_NO_HEADER_INDEX)) {
+          int64_t len = _wtoi64(cl_buf);
+          if (len > 0) content_length = len;
+        }
+      }
+      auto t0 = std::chrono::steady_clock::now();
+      int64_t received = 0;
+      std::vector<char> buf(32768);
+      while (received < 262144) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(req, &avail) || avail == 0) break;
+        DWORD want = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
+        DWORD read = 0;
+        if (!WinHttpReadData(req, buf.data(), want, &read) || read == 0) break;
+        received += read;
+      }
+      auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      if (received > 0) {
+        speed_bps = static_cast<double>(received) / std::max(elapsed, 0.001);
+        ok = true;
+      }
+    }
+  }
+  WinHttpCloseHandle(req);
+  WinHttpCloseHandle(conn);
+  return ok;
+}
+
+bool HttpClient::download_file(const std::string& url,
+                               const std::wstring& dest_path,
+                               int timeout_ms,
+                               std::function<void(int64_t received, int64_t total, double speed_bps)> on_progress,
+                               const std::atomic<bool>* cancel_flag,
+                               std::string& error) {
+  error.clear();
+  if (!session_) { error = "网络未初始化。"; return false; }
+  bool https = true;
+  std::string host, path;
+  int port = 443;
+  if (!util::parse_url(url, https, host, port, path)) {
+    error = "下载地址无效。";
+    return false;
+  }
+
+  HINTERNET conn = WinHttpConnect(static_cast<HINTERNET>(session_), util::to_wide(host).c_str(), static_cast<INTERNET_PORT>(port), 0);
+  if (!conn) { error = "无法连接下载服务器。"; return false; }
+  HINTERNET req = WinHttpOpenRequest(conn, L"GET", util::to_wide(path).c_str(), nullptr,
+                                     WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
+  if (!req) {
+    WinHttpCloseHandle(conn);
+    error = "创建下载请求失败。";
+    return false;
+  }
+
+  WinHttpSetTimeouts(req, 15000, 15000, 20000, timeout_ms);
+  DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+  WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
+  const wchar_t* headers = L"Accept: application/octet-stream, */*\r\nUser-Agent: Piik-RTC-Native\r\n";
+
+  bool ok = false;
+  if (WinHttpSendRequest(req, headers, static_cast<DWORD>(wcslen(headers)), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+      WinHttpReceiveResponse(req, nullptr)) {
+    DWORD status = 0, sz = sizeof(status);
+    WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
+    if (status < 200 || status >= 300) {
+      error = "HTTP " + std::to_string(status);
+    } else {
+      int64_t total = -1;
+      wchar_t cl_buf[64]{};
+      DWORD cl_sz = sizeof(cl_buf);
+      if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, cl_buf, &cl_sz, WINHTTP_NO_HEADER_INDEX)) {
+        int64_t len = _wtoi64(cl_buf);
+        if (len > 0) total = len;
+      }
+
+      HANDLE file = CreateFileW(dest_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (file == INVALID_HANDLE_VALUE) {
+        error = "无法写入本地文件（错误码 " + std::to_string(GetLastError()) + "）。";
+      } else {
+        auto started = std::chrono::steady_clock::now();
+        auto last_report = started;
+        int64_t received = 0;
+        std::vector<char> buf(65536);
+        bool write_ok = true;
+        while (true) {
+          if (cancel_flag && cancel_flag->load()) {
+            error = "下载已取消。";
+            write_ok = false;
+            break;
+          }
+          DWORD avail = 0;
+          if (!WinHttpQueryDataAvailable(req, &avail)) {
+            error = "网络读取中断（错误码 " + std::to_string(GetLastError()) + "）。";
+            write_ok = false;
+            break;
+          }
+          if (avail == 0) break;
+          while (avail > 0) {
+            DWORD want = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
+            DWORD read = 0;
+            if (!WinHttpReadData(req, buf.data(), want, &read)) {
+              error = "下载读取失败（错误码 " + std::to_string(GetLastError()) + "）。";
+              write_ok = false;
+              break;
+            }
+            if (read == 0) { avail = 0; break; }
+            DWORD written = 0;
+            if (!WriteFile(file, buf.data(), read, &written, nullptr) || written != read) {
+              error = "磁盘写入失败。";
+              write_ok = false;
+              break;
+            }
+            received += read;
+            avail -= read;
+            auto now = std::chrono::steady_clock::now();
+            if (on_progress && std::chrono::duration_cast<std::chrono::milliseconds>(now - last_report).count() >= 100) {
+              double sec = std::max(0.001, std::chrono::duration<double>(now - started).count());
+              on_progress(received, total, static_cast<double>(received) / sec);
+              last_report = now;
+            }
+          }
+          if (!write_ok) break;
+        }
+        CloseHandle(file);
+        if (write_ok) {
+          if (total > 0 && received != total) {
+            error = "下载文件不完整。";
+          } else if (received == 0) {
+            error = "下载内容为空。";
+          } else {
+            double sec = std::max(0.001, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+            if (on_progress) on_progress(received, total > 0 ? total : received, static_cast<double>(received) / sec);
+            ok = true;
+          }
+        }
+        if (!ok) DeleteFileW(dest_path.c_str());
+      }
+    }
+  } else {
+    DWORD err = GetLastError();
+    error = err == ERROR_WINHTTP_TIMEOUT ? "下载超时" : ("网络错误 " + std::to_string(err));
+  }
+  WinHttpCloseHandle(req);
+  WinHttpCloseHandle(conn);
+  return ok;
 }
 
 }  // namespace piik::net

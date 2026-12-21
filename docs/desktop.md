@@ -4,7 +4,7 @@
 
 ## 使用方式
 
-1. 运行 `release/Piik-RTC-v<版本>.exe`（火山房间需同级或 `%LOCALAPPDATA%\PiikRTC\native-volc` 目录中的 `VolcEngineRTC.dll` 等运行库）。
+1. 运行 `release/Piik-RTC-v<版本>.exe`（约 1 MB 单文件；火山、声网、即构原生运行时会在首次进入对应房间或开始共享时按需从官方 CDN 自动下载校验，也可在同级或 `%LOCALAPPDATA%\PiikRTC\native-<provider>` 目录预先放置运行库）。
 2. 首次启动填写已部署的 Piik-RTC 服务器地址：
    - 生产环境使用 `https://`，本机调试可以使用 `http://localhost:3000`。
    - 若服务端启用了 HTTP Basic 认证，连接后会在客户端窗口内显示登录页，勾选「记住密码」后通过当前 Windows 账户 DPAPI 加密保存。
@@ -12,10 +12,17 @@
 3. 未锁定服务器时，地址优先级为：`--server=` 启动参数 > `PIIK_SERVER_URL` 环境变量 > `%LOCALAPPDATA%\PiikRTC\config.json` 中已保存地址；右键菜单「服务器设置…」可切换服务器。
 4. 在窗口内右键可打开菜单：「服务器设置… / 锁定地址」「清除保存的登录信息…」「重新加载」「检查更新…」「退出」。
 
-## 检查更新
+## 检查与一键更新
 
 - 支持自动与手动检查 GitHub Releases：优先走 `gh-proxy.org` / `v4.gh-proxy.org` / `gh-proxy.com` / `ghproxy.net` 代理线路，全部不可用时回退官方 GitHub API、`version.json` 与 `releases.atom`。
+- 发现新版本后点击「立即更新」会自动测速选取最快线路下载新版 `Piik-RTC-v<版本>.exe`，校验 SHA-256（来自 GitHub Release `digest` 或清单），校验通过后自动启动新版并接管单实例锁，随后清理旧版可执行文件。
 - 设置环境变量 `PIIK_DISABLE_UPDATE=1` 可跳过启动自动检查。
+
+## 按需原生运行时（火山 / 声网 / 即构）
+
+- 桌面端内置火山（`volc` / `volc2`）、声网（`agora`）、即构（`zego`）三家 C++ 原生 SDK 适配。
+- 进入房间或开启共享前若本地尚未安装对应运行时，客户端会弹窗提示从各服务商官方 CDN（`portal.volccdn.com` / `download.agora.io` / `artifact-node.zego.cloud`）下载压缩包、校验固定 SHA-256，并仅提取所需的 64 位 DLL 至 `%LOCALAPPDATA%\PiikRTC\native-<provider>\<version>\`；也可在「共享与观看设置 → 原生共享组件」提前安装或重装。
+- 声网与即构受其桌面 SDK 接口限制通过 BGRA 帧推送配合 GPU 硬编推流；火山支持 D3D11 纹理/NV12 零拷贝 GPU 直通。
 
 ## 构建与内嵌服务端地址
 
@@ -26,7 +33,7 @@
 
 ```bash
 npm run desktop:dev             # 启动/复用本地服务，必要时编译并运行桌面端
-npm run desktop:native:build    # 下载并整理火山引擎原生 SDK 运行库
+npm run desktop:native:build    # 缓存火山/声网/即构官方原生 SDK（支持 --headers-only 仅拉取构建头文件）
 npm run desktop:build           # 编译 C++ 桌面端并输出 release/Piik-RTC-v<版本>.exe
 ```
 

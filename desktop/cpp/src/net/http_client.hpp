@@ -1,6 +1,9 @@
 #pragma once
-#include <string>
+#include <atomic>
+#include <cstdint>
+#include <functional>
 #include <mutex>
+#include <string>
 #include "core/json.hpp"
 
 namespace piik::net {
@@ -36,6 +39,17 @@ class HttpClient {
 
   // Direct GET for external HTTPS URLs (e.g. GitHub Release update check)
   HttpResponse get_external(const std::string& url, int timeout_ms = 15000);
+
+  // Speed probe for mirror ranking (requests first 256 KB via Range header)
+  bool probe_download(const std::string& url, int64_t& content_length, double& speed_bps, int timeout_ms = 6000);
+
+  // Streaming file download with redirect handling, progress updates, and cancellation
+  bool download_file(const std::string& url,
+                     const std::wstring& dest_path,
+                     int timeout_ms,
+                     std::function<void(int64_t received, int64_t total, double speed_bps)> on_progress,
+                     const std::atomic<bool>* cancel_flag,
+                     std::string& error);
 
  private:
   void* session_ = nullptr;

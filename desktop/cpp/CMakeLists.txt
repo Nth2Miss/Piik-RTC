@@ -24,17 +24,23 @@ elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../package.json")
 endif()
 set(PIIK_DEFAULT_SERVER_URL "" CACHE STRING "Optional embedded locked server URL")
 
-# Optional cached VolcEngineRTC headers for building VolcProvider (runtime loads DLL dynamically)
+# Optional cached SDK headers for building VolcProvider / AgoraProvider / ZegoProvider (runtime loads DLLs dynamically)
 set(VOLC_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../.cache/volc-native/volc-native-sdk/VolcEngineRTC_Windows_3.60.107.2100/VolcEngineRTC" CACHE PATH "Path to VolcEngineRTC Windows SDK")
+set(AGORA_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../.cache/agora-native/agora-native-sdk/Agora_Native_SDK_for_Windows_FULL/sdk" CACHE PATH "Path to Agora Native Windows SDK")
+set(ZEGO_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../.cache/zego-native/zego-native-sdk/release/Library/x64" CACHE PATH "Path to Zego Express Windows SDK")
 
 add_executable(PiikNative WIN32
   src/main.cpp
+  src/core/updater.cpp
   src/net/http_client.cpp
   src/net/ws_client.cpp
   src/capture/source_list.cpp
   src/capture/wgc_capture.cpp
   src/capture/wasapi_audio.cpp
+  src/rtc/native_runtime.cpp
   src/rtc/volc_provider.cpp
+  src/rtc/agora_provider.cpp
+  src/rtc/zego_provider.cpp
   src/ui/renderer.cpp
   src/ui/app_ui.cpp
   app.rc
@@ -51,8 +57,28 @@ if(EXISTS "${VOLC_SDK_DIR}/include/bytertc_engine.h" AND EXISTS "${VOLC_SDK_DIR}
   target_link_options(PiikNative PRIVATE /DELAYLOAD:VolcEngineRTC.dll)
   target_compile_definitions(PiikNative PRIVATE PIIK_HAS_VOLC_HEADERS=1)
 else()
-  message(WARNING "VolcEngineRTC SDK not found at ${VOLC_SDK_DIR}. Run `npm run desktop:native:build` first to enable Volc native RTC.")
+  message(WARNING "VolcEngineRTC SDK not found at ${VOLC_SDK_DIR}. Run `node scripts/build-native-rtc.mjs --headers-only` first to enable Volc native RTC.")
   target_compile_definitions(PiikNative PRIVATE PIIK_HAS_VOLC_HEADERS=0)
+endif()
+
+if(EXISTS "${AGORA_SDK_DIR}/high_level_api/include/IAgoraRtcEngine.h" AND EXISTS "${AGORA_SDK_DIR}/x86_64/agora_rtc_sdk.dll.lib")
+  target_include_directories(PiikNative PRIVATE "${AGORA_SDK_DIR}/high_level_api/include")
+  target_link_libraries(PiikNative PRIVATE "${AGORA_SDK_DIR}/x86_64/agora_rtc_sdk.dll.lib" delayimp)
+  target_link_options(PiikNative PRIVATE /DELAYLOAD:agora_rtc_sdk.dll)
+  target_compile_definitions(PiikNative PRIVATE PIIK_HAS_AGORA_HEADERS=1)
+else()
+  message(WARNING "Agora SDK not found at ${AGORA_SDK_DIR}. Run `node scripts/build-native-rtc.mjs --headers-only` first to enable Agora native RTC.")
+  target_compile_definitions(PiikNative PRIVATE PIIK_HAS_AGORA_HEADERS=0)
+endif()
+
+if(EXISTS "${ZEGO_SDK_DIR}/include/ZegoExpressSDK.h" AND EXISTS "${ZEGO_SDK_DIR}/ZegoExpressEngine.lib")
+  target_include_directories(PiikNative PRIVATE "${ZEGO_SDK_DIR}/include")
+  target_link_libraries(PiikNative PRIVATE "${ZEGO_SDK_DIR}/ZegoExpressEngine.lib" delayimp)
+  target_link_options(PiikNative PRIVATE /DELAYLOAD:ZegoExpressEngine.dll)
+  target_compile_definitions(PiikNative PRIVATE PIIK_HAS_ZEGO_HEADERS=1)
+else()
+  message(WARNING "Zego SDK not found at ${ZEGO_SDK_DIR}. Run `node scripts/build-native-rtc.mjs --headers-only` first to enable Zego native RTC.")
+  target_compile_definitions(PiikNative PRIVATE PIIK_HAS_ZEGO_HEADERS=0)
 endif()
 
 target_compile_definitions(PiikNative PRIVATE
@@ -90,6 +116,8 @@ target_link_libraries(PiikNative PRIVATE
   windowsapp
   comdlg32
   shlwapi
+  bcrypt
+  winmm
 )
 
 if(MSVC)

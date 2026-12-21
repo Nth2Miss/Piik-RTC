@@ -15,12 +15,17 @@
 #include "net/http_client.hpp"
 #include "net/ws_client.hpp"
 #include "renderer.hpp"
+#include "core/updater.hpp"
+#include "rtc/rtc_provider.hpp"
+#include "rtc/native_runtime.hpp"
 #include "rtc/volc_provider.hpp"
+#include "rtc/agora_provider.hpp"
+#include "rtc/zego_provider.hpp"
 
 namespace piik::ui {
 
 enum class View { Setup, Auth, Welcome, Lobby, Status, Room };
-enum class Modal { None, CreateRoom, EditRoom, JoinInvite, Settings, CapturePicker, Connection, Members, Help, RemoveRoom, Update };
+enum class Modal { None, CreateRoom, EditRoom, JoinInvite, Settings, CapturePicker, Connection, Members, Help, RemoveRoom, Update, NativeInstall };
 
 struct TextInputState {
   std::string id;
@@ -107,7 +112,14 @@ class AppUI {
   void copy_invite();
   void export_diagnostics();
   void check_update(bool manual);
+  void start_update_install();
+  void open_native_install(const std::string& provider, bool auto_enter_room, bool auto_share, bool auto_start = false);
+  void start_native_install();
   void renew_rtc_token();
+  rtc::IRtcProvider* rtc_for(const std::string& provider);
+  rtc::IRtcProvider* active_rtc();
+  void start_room_rtc();
+  void start_room_rtc(const std::string& app_id, const std::string& token);
 
   // Drawing primitives
   void add_hit(const D2D1_RECT_F& r, std::function<void()> fn);
@@ -148,6 +160,8 @@ class AppUI {
   void draw_modal_help();
   void draw_modal_remove();
   void draw_modal_update();
+  void draw_modal_native_install();
+  void draw_progress_bar(const D2D1_RECT_F& r, float progress);
 
   TextInputState* find_input(const std::string& id);
   std::string* focused_value();
@@ -165,6 +179,8 @@ class AppUI {
   capture::WgcCapture* wgc_ = nullptr;
   capture::WasapiAudioCapture audio_;
   rtc::VolcProvider volc_;
+  rtc::AgoraProvider agora_;
+  rtc::ZegoProvider zego_;
 
   std::mutex ui_queue_gate_;
   std::queue<std::function<void()>> ui_queue_;
@@ -233,12 +249,41 @@ class AppUI {
   bool invite_popover_open_ = false;
   View status_return_view_ = View::Lobby;
 
-  // Update check state (.sw-native-gate / UpdatePrompt)
-  enum class UpdateDialogKind { None, Checking, Latest, Available, Error };
+  // Update check & self-updater state (.sw-native-gate / UpdatePrompt / VersionEntryPrompt)
+  enum class UpdateDialogKind { None, Checking, Latest, Available, Installing, Error, BlockedVersion };
   UpdateDialogKind update_kind_ = UpdateDialogKind::None;
+  core::UpdateCheckResult update_info_;
   std::string update_latest_version_;
   std::string update_download_url_;
   std::string update_error_;
+  std::string update_blocked_min_;
+  std::string update_blocked_room_;
+  float update_progress_ = -1.0f;
+  std::string update_progress_stage_;
+  uint64_t update_downloaded_bytes_ = 0;
+  uint64_t update_total_bytes_ = 0;
+  double update_speed_bps_ = 0.0;
+  bool update_busy_ = false;
+  std::atomic<bool> update_cancel_{false};
+
+  // Native RTC runtime installer state (NativeEntryPrompt / NativeComponentSettings / nativeSharePrompt)
+  enum class NativeInstallStage { Confirm, Downloading, Done, Error };
+  NativeInstallStage native_stage_ = NativeInstallStage::Confirm;
+  std::string native_provider_;
+  rtc::RuntimeStatus native_status_;
+  bool native_enter_after_ = false;
+  bool native_share_after_ = false;
+  bool native_has_pending_room_ = false;
+  Room native_pending_room_;
+  std::string last_rtc_app_id_;
+  std::string last_rtc_token_;
+  float native_progress_ = -1.0f;
+  std::string native_progress_stage_;
+  uint64_t native_downloaded_bytes_ = 0;
+  uint64_t native_total_bytes_ = 0;
+  double native_speed_bps_ = 0.0;
+  std::string native_error_;
+  std::atomic<bool> native_cancel_{false};
 
   // Capture picker state
   std::string picker_tab_ = "window";

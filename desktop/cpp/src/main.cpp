@@ -6,6 +6,8 @@
 #include <objbase.h>
 #include <algorithm>
 #include <string>
+#include <thread>
+#include <vector>
 #include "core/config.hpp"
 #include "core/util.hpp"
 #include "ui/app_ui.hpp"
@@ -151,6 +153,8 @@ struct CmdArgs {
   std::wstring server;
   std::wstring demo_view;
   std::wstring screenshot;
+  DWORD restart_after = 0;
+  std::wstring delete_old;
   int width = 0;
   int height = 0;
 };
@@ -165,7 +169,13 @@ CmdArgs parse_args(LPWSTR) {
       if (arg.rfind(L"--server=", 0) == 0) out.server = arg.substr(9);
       else if (arg.rfind(L"--demo-view=", 0) == 0) out.demo_view = arg.substr(12);
       else if (arg.rfind(L"--screenshot=", 0) == 0) out.screenshot = arg.substr(13);
-      else if (arg.rfind(L"--size=", 0) == 0) {
+      else if (arg.rfind(L"--restart-after=", 0) == 0) out.restart_after = static_cast<DWORD>(_wtoi(arg.substr(16).c_str()));
+      else if (arg.rfind(L"--delete-old=", 0) == 0) {
+        out.delete_old = arg.substr(13);
+        if (out.delete_old.size() >= 2 && out.delete_old.front() == L'"' && out.delete_old.back() == L'"') {
+          out.delete_old = out.delete_old.substr(1, out.delete_old.size() - 2);
+        }
+      } else if (arg.rfind(L"--size=", 0) == 0) {
         std::wstring sz = arg.substr(7);
         size_t xp = sz.find(L'x');
         if (xp != std::wstring::npos) {
@@ -179,6 +189,35 @@ CmdArgs parse_args(LPWSTR) {
   return out;
 }
 
+void wait_for_previous_process(DWORD pid) {
+  if (pid == 0 || pid == GetCurrentProcessId()) return;
+  HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+  if (!h) return;
+  WaitForSingleObject(h, 120000);
+  CloseHandle(h);
+}
+
+void schedule_delete_old_exe(const std::wstring& old_path) {
+  if (old_path.empty()) return;
+  std::wstring self = piik::util::exe_path();
+  wchar_t fa[MAX_PATH]{}, fb[MAX_PATH]{};
+  GetFullPathNameW(old_path.c_str(), MAX_PATH, fa, nullptr);
+  GetFullPathNameW(self.c_str(), MAX_PATH, fb, nullptr);
+  if (_wcsicmp(fa, fb) == 0) return;
+
+  std::thread([path = std::wstring(fa)] {
+    for (int attempt = 0; attempt < 40; ++attempt) {
+      if (!piik::util::file_exists(path)) return;
+      if (DeleteFileW(path.c_str())) {
+        piik::util::log_write("updater removed old exe: " + piik::util::to_utf8(path));
+        return;
+      }
+      Sleep(250);
+    }
+    piik::util::log_write("updater could not remove old exe: " + piik::util::to_utf8(path));
+  }).detach();
+}
+
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) {
@@ -186,6 +225,24 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
   auto args = parse_args(lpCmdLine);
+  if (args.restart_after > 0) wait_for_previous_process(args.restart_after);
+
+  HANDLE single_mutex = nullptr;
+  bool headless_inspect = !args.demo_view.empty() || !args.screenshot.empty();
+  if (!headless_inspect) {
+    single_mutex = CreateMutexW(nullptr, TRUE, L"PiikRTC.SingleInstance");
+    if (single_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+      // Wait briefly in case old instance is finishing shutdown during self-update
+      DWORD wait = WaitForSingleObject(single_mutex, args.restart_after > 0 ? 5000 : 150);
+      if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
+        CloseHandle(single_mutex);
+        CoUninitialize();
+        return 0;
+      }
+    }
+  }
+  schedule_delete_old_exe(args.delete_old);
+
   piik::AppConfig config;
   config.load(args.server);
 
@@ -260,6 +317,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
   }
 
   g_app = nullptr;
+  if (single_mutex) {
+    ReleaseMutex(single_mutex);
+    CloseHandle(single_mutex);
+  }
   CoUninitialize();
   return static_cast<int>(msg.wParam);
 }

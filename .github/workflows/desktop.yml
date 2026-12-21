@@ -41,11 +41,14 @@ jobs:
           PIIK_RELEASE_VERSION: ${{ inputs.version }}
         run: node scripts/desktop-version.mjs
 
-      - name: Cache Volc native SDK
+      - name: Cache native SDK archives
         uses: actions/cache@v4
         with:
-          path: .cache/volc-native/volc-native-sdk.zip
-          key: volc-native-${{ runner.os }}-${{ hashFiles('scripts/build-native-rtc.mjs') }}
+          path: |
+            .cache/volc-native/volc-native-sdk.zip
+            .cache/agora-native/agora-native-sdk.zip
+            .cache/zego-native/zego-native-sdk.zip
+          key: rtc-native-${{ runner.os }}-${{ hashFiles('scripts/build-native-rtc.mjs') }}
 
       - name: Test Windows archive handling
         run: node --test server/tests/windows-archive.test.js
@@ -64,7 +67,6 @@ jobs:
           name: Piik-RTC-desktop-v${{ steps.version.outputs.version }}
           path: |
             release/Piik-RTC-v${{ steps.version.outputs.version }}.exe
-            release/native-volc-v*.zip
             release/version.json
             release/release-notes.md
           if-no-files-found: error
@@ -111,7 +113,7 @@ jobs:
           body_path: release/release-notes.md
           files: |
             release/Piik-RTC-v${{ needs.build.outputs.version }}.exe
-            release/native-volc-v*.zip
             release/version.json
+            release/release-notes.md
           generate_release_notes: ${{ steps.release-notes.outputs.generate == 'true' }}
           fail_on_unmatched_files: true

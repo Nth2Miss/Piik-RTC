@@ -1,22 +1,37 @@
 import { readFileSync, writeFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
+import path from 'node:path';
 
-export function releaseNotes(text) {
-  const manifest = JSON.parse(text);
-  const native = manifest?.native;
-  if (typeof manifest?.version !== 'string' || !manifest.version || typeof manifest.exe !== 'string' || !manifest.exe ||
-      !Number.isSafeInteger(manifest.exeSize) || manifest.exeSize <= 0 || !/^[a-fA-F0-9]{64}$/.test(manifest.exeSha256 || '') ||
-      typeof native?.version !== 'string' || !native.version || typeof native.file !== 'string' || !native.file ||
-      !Number.isSafeInteger(native.size) || native.size <= 0 || !/^[a-fA-F0-9]{64}$/.test(native.sha256 || '')) {
-    throw new Error('桌面版本清单缺少版本或原生组件信息。');
+export function releaseNotes(manifest) {
+  const sha = /^[0-9a-f]{64}$/i;
+  if (typeof manifest?.version !== 'string' || !manifest.version) throw new Error('Desktop version manifest is missing version');
+  if (typeof manifest?.exe !== 'string' || !manifest.exe) throw new Error('Desktop version manifest is missing exe filename');
+  if (!Number.isFinite(manifest?.exeSize) || manifest.exeSize <= 0 || !sha.test(String(manifest?.exeSha256 || ''))) {
+    throw new Error('Desktop version manifest is missing executable integrity metadata');
   }
-  const json = JSON.stringify(manifest).replaceAll('-->', '--\\u003e');
-  return `<!-- piik-version\n${json}\n-->\n`;
+  const hasNative = Boolean(manifest?.native);
+  if (hasNative) {
+    const n = manifest.native;
+    if (typeof n?.version !== 'string' || !n.version || typeof n?.file !== 'string' || !n.file || !Number.isFinite(n?.size) || n.size <= 0 || !sha.test(String(n?.sha256 || ''))) {
+      throw new Error('Desktop version manifest has invalid native component metadata');
+    }
+  }
+  const mb = size => `${(size / 1024 / 1024).toFixed(2)} MB`;
+  const lines = [
+    `## Piik-RTC 桌面端 v${manifest.version}`,
+    '',
+    `- 主程序：\`${manifest.exe}\`（${mb(manifest.exeSize)}，SHA-256 \`${manifest.exeSha256}\`）`,
+    '- 运行方式：单文件 C++ 原生客户端，支持应用内一键下载校验更新；火山引擎、声网 Agora、即构 ZEGO 原生组件按需从官方 CDN 自动下载校验。',
+  ];
+  if (hasNative) {
+    lines.push(`- 火山原生组件：\`${manifest.native.file}\`（v${manifest.native.version}，${mb(manifest.native.size)}，SHA-256 \`${manifest.native.sha256}\`）`);
+  }
+  lines.push('', `<!-- piik-version ${JSON.stringify(manifest)} -->`);
+  return lines.join('\n');
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const input = process.argv[2] || 'release/version.json';
-  const output = process.argv[3] || 'release/release-notes.md';
-  writeFileSync(output, releaseNotes(readFileSync(input, 'utf8')));
-  console.log(`Release 版本说明：${output}`);
+const isEntry = import.meta.url === `file:///${path.resolve(process.argv[1] || '').replaceAll('\\', '/')}`;
+if (isEntry) {
+  const root = path.resolve(import.meta.dirname, '..');
+  const manifest = JSON.parse(readFileSync(path.join(root, 'release', 'version.json'), 'utf8'));
+  writeFileSync(path.join(root, 'release', 'release-notes.md'), releaseNotes(manifest) + '\n');
 }
