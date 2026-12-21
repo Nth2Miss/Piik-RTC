@@ -36,7 +36,7 @@ class Renderer {
   // GPU Video rendering (called between begin_frame and end_frame or via overlay)
   void upload_remote_i420(const RawFrameI420& frame);
   void upload_local_bgra(const uint8_t* data, int stride, int width, int height);
-  void update_local_texture(ID3D11Texture2D* tex, int width, int height);
+  void update_local_texture(ID3D11Texture2D* tex, int width, int height, bool is_nv12 = false);
   void clear_video();
   bool has_video() const { return has_video_; }
   // Draws video directly with D3D11 shader inside the given DIP rectangle (call before D2D overlay controls)
@@ -69,8 +69,20 @@ class Renderer {
                  bool mono = false);
   float measure_text_width(const std::string& utf8, float size, DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL);
 
-  void draw_brand_mark(float cx, float cy, float size, const D2D1_COLOR_F& ink);
+  void draw_brand_mark(float cx, float cy, float size, const D2D1_COLOR_F& ink, float anim_sec = -1.0f, bool dark = false);
   void draw_icon(Icon icon, float cx, float cy, float size, const D2D1_COLOR_F& color, float stroke = 1.9f, float spin_rad = 0.0f);
+  void draw_quality_tile_glyph(float cx, float cy, int lines, bool high_fps, const D2D1_COLOR_F& color);
+  void draw_tv_bezel(const D2D1_RECT_F& outer, const D2D1_RECT_F& screen, const Theme& t, bool live, bool connecting, float anim_time = 0.0f);
+  void draw_stage_comic(float cx, float cy, float max_w, bool connecting, float anim_time);
+  void draw_tooltip(const D2D1_RECT_F& anchor, const std::string& text, float alpha, bool below, const Theme& t);
+  void fill_vertical_gradient(const D2D1_RECT_F& r, const D2D1_COLOR_F& top, const D2D1_COLOR_F& bottom, float radius = 0.0f);
+  void fill_diagonal_gradient(const D2D1_RECT_F& r, const D2D1_COLOR_F& c0, const D2D1_COLOR_F& c1, float radius = 0.0f);
+  void stroke_dashed_round(const D2D1_RECT_F& r, float radius, const D2D1_COLOR_F& c, float width = 1.5f);
+  void draw_couch_bench(float x, float y, float w, float h, bool dark);
+  void draw_pawn(float cx, float cy, const D2D1_COLOR_F& color, bool is_host, bool is_you, float lift, uint32_t seed, float anim_time);
+  void push_transform(const D2D1::Matrix3x2F& m);
+  void pop_transform();
+  bool save_backbuffer_png(const std::wstring& path);
 
  private:
   bool create_video_pipeline();
@@ -105,13 +117,14 @@ class Renderer {
   // Video shader resources
   Microsoft::WRL::ComPtr<ID3D11VertexShader> vs_;
   Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_i420_;
+  Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_nv12_;
   Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_bgra_;
   Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler_;
   Microsoft::WRL::ComPtr<ID3D11BlendState> blend_;
 
   std::mutex video_gate_;
   bool has_video_ = false;
-  bool video_is_i420_ = false;
+  int video_mode_ = 0;  // 0=BGRA, 1=I420, 2=NV12
   int video_w_ = 0;
   int video_h_ = 0;
   RawFrameI420 pending_i420_;
@@ -123,6 +136,9 @@ class Renderer {
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv_y_;
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv_u_;
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv_v_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> tex_nv12_;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv_nv12_y_;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv_nv12_uv_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> tex_bgra_;
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv_bgra_;
 };

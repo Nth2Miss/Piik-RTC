@@ -8,6 +8,7 @@
 #include <wrl/implements.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <vector>
 #include "core/util.hpp"
 
@@ -18,6 +19,7 @@ namespace {
 class ActivationHandler final
     : public Microsoft::WRL::RuntimeClass<
           Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+          Microsoft::WRL::FtmBase,
           IActivateAudioInterfaceCompletionHandler> {
  public:
   HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -71,6 +73,22 @@ Microsoft::WRL::ComPtr<IAudioClient> create_system_client(std::string& error) {
   return client;
 }
 
+bool process_exists(DWORD pid) {
+  if (pid == 0) return false;
+  HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!h) return false;
+  DWORD code = 0;
+  bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+  CloseHandle(h);
+  return alive;
+}
+
+std::string hex_hr(HRESULT hr) {
+  char buf[24];
+  std::snprintf(buf, sizeof(buf), "0x%08X", static_cast<unsigned int>(hr));
+  return buf;
+}
+
 Microsoft::WRL::ComPtr<IAudioClient> create_process_client(DWORD pid, bool include_tree, std::string& error) {
   AUDIOCLIENT_ACTIVATION_PARAMS params{};
   params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
@@ -93,15 +111,18 @@ Microsoft::WRL::ComPtr<IAudioClient> create_process_client(DWORD pid, bool inclu
       handler.Get(),
       &op);
   if (FAILED(hr)) {
-    error = "启动程序音频采集失败。";
+    util::log_write("WASAPI ActivateAudioInterfaceAsync failed: pid=" + std::to_string(pid) + " hr=" + hex_hr(hr));
+    error = "启动程序音频采集失败（" + hex_hr(hr) + "）。";
     return nullptr;
   }
   if (WaitForSingleObject(handler->done, 15000) != WAIT_OBJECT_0) {
+    util::log_write("WASAPI ActivateAudioInterfaceAsync timed out: pid=" + std::to_string(pid));
     error = "启动程序音频采集超时。";
     return nullptr;
   }
   if (FAILED(handler->hr) || !handler->client) {
-    error = "无法初始化程序级音频环回。";
+    util::log_write("WASAPI process loopback activate result failed: pid=" + std::to_string(pid) + " hr=" + hex_hr(handler->hr));
+    error = "无法初始化程序级音频环回（" + hex_hr(handler->hr) + "）。";
     return nullptr;
   }
   return handler->client;
@@ -150,71 +171,117 @@ void WasapiAudioCapture::stop() {
 void WasapiAudioCapture::run(AudioMode mode, DWORD pid) {
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
-  std::string err;
-  Microsoft::WRL::ComPtr<IAudioClient> client =
-      mode == AudioMode::System
-          ? create_system_client(err)
-          : create_process_client(pid, mode == AudioMode::Include, err);
-
-  if (!client) {
+  // If excluding a voice app that already exited, cleanly fall back to full system loopback
+  if (mode == AudioMode::Exclude && !process_exists(pid)) {
+    util::log_write("WASAPI exclude target exited, falling back to system loopback");
+    mode = AudioMode::System;
+    pid = 0;
+  }
+  if (mode == AudioMode::Include && !process_exists(pid)) {
     running_.store(false);
-    if (on_error_) on_error_(err.empty() ? "音频采集初始化失败。" : err);
+    if (on_error_) on_error_("要采集的程序已退出，请重新选择。");
     CoUninitialize();
     return;
   }
 
-  WAVEFORMATEX pcm48{};
-  pcm48.wFormatTag = WAVE_FORMAT_PCM;
-  pcm48.nChannels = 2;
-  pcm48.nSamplesPerSec = 48000;
-  pcm48.wBitsPerSample = 16;
-  pcm48.nBlockAlign = 4;
-  pcm48.nAvgBytesPerSec = 48000 * 4;
-
-  DWORD flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+  struct Attempt {
+    DWORD rate;
+    bool mix_format;
+    bool auto_convert;
+  };
+  std::vector<Attempt> attempts;
   if (mode == AudioMode::System) {
-    flags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    attempts = {{48000, false, true}, {44100, false, false}, {0, true, false}};
+  } else {
+    attempts = {{48000, false, false}, {44100, false, false}};
   }
 
+  Microsoft::WRL::ComPtr<IAudioClient> client;
   int sample_rate = 48000;
   int channels = 2;
   int bits = 16;
   bool is_float = false;
+  std::string last_err;
+  HRESULT last_hr = E_FAIL;
 
-  HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000, 0, &pcm48, nullptr);
-  if (FAILED(hr) && mode == AudioMode::System) {
-    WAVEFORMATEX* mix = nullptr;
-    if (SUCCEEDED(client->GetMixFormat(&mix)) && mix) {
-      hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                              AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                              200000, 0, mix, nullptr);
-      if (SUCCEEDED(hr)) {
-        sample_rate = static_cast<int>(mix->nSamplesPerSec);
-        channels = static_cast<int>(mix->nChannels);
-        bits = static_cast<int>(mix->wBitsPerSample);
-        is_float = is_float_format(mix);
-      }
-      CoTaskMemFree(mix);
+  for (const auto& att : attempts) {
+    std::string cerr;
+    auto cand = (mode == AudioMode::System)
+                    ? create_system_client(cerr)
+                    : create_process_client(pid, mode == AudioMode::Include, cerr);
+    if (!cand) {
+      last_err = cerr;
+      break;
     }
-  } else if (FAILED(hr)) {
-    pcm48.nSamplesPerSec = 44100;
-    pcm48.nAvgBytesPerSec = 44100 * 4;
-    hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000, 0, &pcm48, nullptr);
-    if (SUCCEEDED(hr)) sample_rate = 44100;
+
+    DWORD flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+    if (att.auto_convert) {
+      flags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    }
+
+    HRESULT hr = E_FAIL;
+    if (att.mix_format) {
+      WAVEFORMATEX* mix = nullptr;
+      if (SUCCEEDED(cand->GetMixFormat(&mix)) && mix) {
+        hr = cand->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000, 0, mix, nullptr);
+        if (SUCCEEDED(hr)) {
+          sample_rate = static_cast<int>(mix->nSamplesPerSec);
+          channels = static_cast<int>(mix->nChannels);
+          bits = static_cast<int>(mix->wBitsPerSample);
+          is_float = is_float_format(mix);
+        }
+        CoTaskMemFree(mix);
+      }
+    } else {
+      WAVEFORMATEX pcm{};
+      pcm.wFormatTag = WAVE_FORMAT_PCM;
+      pcm.nChannels = 2;
+      pcm.nSamplesPerSec = att.rate;
+      pcm.wBitsPerSample = 16;
+      pcm.nBlockAlign = 4;
+      pcm.nAvgBytesPerSec = att.rate * 4;
+      hr = cand->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000, 0, &pcm, nullptr);
+      if (SUCCEEDED(hr)) {
+        sample_rate = static_cast<int>(att.rate);
+        channels = 2;
+        bits = 16;
+        is_float = false;
+      }
+    }
+
+    last_hr = hr;
+    if (SUCCEEDED(hr)) {
+      client = cand;
+      break;
+    }
+    util::log_write("WASAPI Initialize attempt failed: rate=" + std::to_string(att.rate) +
+                    " mix=" + std::to_string(att.mix_format) + " hr=" + hex_hr(hr));
   }
 
-  HANDLE ready_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-  Microsoft::WRL::ComPtr<IAudioCaptureClient> capture;
-  if (FAILED(hr) || !ready_event || FAILED(client->SetEventHandle(ready_event)) ||
-      FAILED(client->GetService(IID_PPV_ARGS(&capture))) || FAILED(client->Start())) {
-    if (ready_event) CloseHandle(ready_event);
+  if (!client) {
     running_.store(false);
-    if (on_error_) on_error_("无法启动 WASAPI 音频采集。");
+    std::string msg = last_err.empty() ? ("无法启动 WASAPI 音频采集（" + hex_hr(last_hr) + "）。") : last_err;
+    if (on_error_) on_error_(msg);
     CoUninitialize();
     return;
   }
 
-  util::log_write("WASAPI audio started: " + std::to_string(sample_rate) + "Hz " + std::to_string(channels) + "ch");
+  HANDLE ready_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  Microsoft::WRL::ComPtr<IAudioCaptureClient> capture;
+  HRESULT hr = S_OK;
+  if (!ready_event || FAILED(hr = client->SetEventHandle(ready_event)) ||
+      FAILED(hr = client->GetService(IID_PPV_ARGS(&capture))) || FAILED(hr = client->Start())) {
+    util::log_write("WASAPI start/service failed: hr=" + hex_hr(hr));
+    if (ready_event) CloseHandle(ready_event);
+    running_.store(false);
+    if (on_error_) on_error_("无法启动 WASAPI 音频采集（" + hex_hr(hr) + "）。");
+    CoUninitialize();
+    return;
+  }
+
+  util::log_write("WASAPI audio started: mode=" + std::to_string(static_cast<int>(mode)) +
+                  " pid=" + std::to_string(pid) + " " + std::to_string(sample_rate) + "Hz " +
+                  std::to_string(channels) + "ch");
   std::vector<int16_t> s16_buf;
   HANDLE waits[2] = {stop_event_, ready_event};
 

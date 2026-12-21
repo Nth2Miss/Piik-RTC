@@ -234,6 +234,8 @@ HttpResponse HttpClient::get_external(const std::string& url, int timeout_ms) {
                                      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
   if (!req) { WinHttpCloseHandle(conn); resp.error = "请求创建失败。"; return resp; }
   WinHttpSetTimeouts(req, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+  DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+  WinHttpSetOption(req, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
   const wchar_t* headers = L"Accept: application/vnd.github+json, application/json\r\nUser-Agent: Piik-RTC-Native\r\n";
   if (WinHttpSendRequest(req, headers, static_cast<DWORD>(wcslen(headers)), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
       WinHttpReceiveResponse(req, nullptr)) {
@@ -251,8 +253,21 @@ HttpResponse HttpClient::get_external(const std::string& url, int timeout_ms) {
       resp.body.append(chunk.data(), read);
       if (resp.body.size() > 2 * 1024 * 1024) break;
     }
+    if (!resp.ok()) {
+      auto j = resp.json();
+      if (j.is_object() && j.has("message") && j["message"].is_string()) {
+        resp.error = "HTTP " + std::to_string(resp.status) + " (" + j["message"].as_string() + ")";
+      } else if (j.is_object() && j.has("error") && j["error"].is_string()) {
+        resp.error = j["error"].as_string();
+      } else {
+        resp.error = "HTTP " + std::to_string(resp.status);
+      }
+    }
   } else {
-    resp.error = "网络请求失败（" + std::to_string(GetLastError()) + "）。";
+    DWORD err = GetLastError();
+    resp.error = err == ERROR_WINHTTP_TIMEOUT
+                     ? "请求超时"
+                     : ("网络请求失败（错误码 " + std::to_string(err) + "）");
   }
   WinHttpCloseHandle(req);
   WinHttpCloseHandle(conn);

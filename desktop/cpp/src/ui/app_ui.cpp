@@ -89,6 +89,75 @@ std::string codec_label(int codec_type) {
   return "—";
 }
 
+bool parse_semver(const std::string& raw, int out[3]) {
+  std::string s = util::trim(raw);
+  if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) s = s.substr(1);
+  int vals[3] = {0, 0, 0};
+  int idx = 0;
+  bool any = false;
+  for (size_t i = 0; i < s.size() && idx < 3; ++i) {
+    char c = s[i];
+    if (c >= '0' && c <= '9') {
+      vals[idx] = vals[idx] * 10 + (c - '0');
+      any = true;
+    } else if (c == '.') {
+      ++idx;
+    } else {
+      break;
+    }
+  }
+  if (!any) return false;
+  out[0] = vals[0];
+  out[1] = vals[1];
+  out[2] = vals[2];
+  return true;
+}
+
+int compare_semver(const std::string& a, const std::string& b) {
+  int va[3] = {0, 0, 0}, vb[3] = {0, 0, 0};
+  if (!parse_semver(a, va) || !parse_semver(b, vb)) return 0;
+  for (int i = 0; i < 3; ++i) {
+    if (va[i] > vb[i]) return 1;
+    if (va[i] < vb[i]) return -1;
+  }
+  return 0;
+}
+
+std::string extract_version_token(const std::string& text) {
+  for (size_t i = 0; i < text.size(); ++i) {
+    if (text[i] < '0' || text[i] > '9') continue;
+    size_t j = i;
+    int dots = 0;
+    while (j < text.size() && ((text[j] >= '0' && text[j] <= '9') || text[j] == '.')) {
+      if (text[j] == '.') ++dots;
+      ++j;
+    }
+    if (dots >= 2) {
+      std::string cand = text.substr(i, j - i);
+      int parsed[3]{};
+      if (parse_semver(cand, parsed)) {
+        return std::to_string(parsed[0]) + "." + std::to_string(parsed[1]) + "." + std::to_string(parsed[2]);
+      }
+    }
+    i = j;
+  }
+  return {};
+}
+
+std::string extract_atom_latest_tag(const std::string& xml) {
+  size_t e0 = xml.find("<entry>");
+  size_t e1 = xml.find("</entry>", e0 == std::string::npos ? 0 : e0);
+  if (e0 == std::string::npos || e1 == std::string::npos) return {};
+  std::string entry = xml.substr(e0, e1 - e0);
+  size_t t0 = entry.find("<title>");
+  size_t t1 = entry.find("</title>", t0 == std::string::npos ? 0 : t0);
+  if (t0 != std::string::npos && t1 != std::string::npos) {
+    std::string ver = extract_version_token(entry.substr(t0 + 7, t1 - (t0 + 7)));
+    if (!ver.empty()) return ver;
+  }
+  return extract_version_token(entry);
+}
+
 void pop_utf8_char(std::string& s) {
   while (!s.empty()) {
     unsigned char back = static_cast<unsigned char>(s.back());
@@ -121,24 +190,290 @@ AppUI::AppUI(HWND hwnd, AppConfig config) : hwnd_(hwnd), config_(std::move(confi
   name_input_ = config_.username;
   auth_remember_ = config_.remember_auth;
   draft_prefs_ = config_.prefs;
+  theme_t_ = config_.dark_theme ? 1.0f : 0.0f;
+  active_theme_ = Theme::lerp(light_theme_, dark_theme_, theme_t_);
+  wide_t_ = config_.prefs.wide ? 1.0f : 0.0f;
+  LARGE_INTEGER freq{}, now{};
+  QueryPerformanceFrequency(&freq);
+  QueryPerformanceCounter(&now);
+  qpc_freq_ = freq.QuadPart;
+  last_qpc_ = now.QuadPart;
+}
+
+uint64_t AppUI::anim_key(const char* tag, int64_t a, int64_t b, const std::string& label) {
+  uint64_t h = 14695981039346656037ULL;
+  auto mix_b = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+  for (const char* p = tag; *p; ++p) mix_b(static_cast<unsigned char>(*p));
+  mix_b(static_cast<uint64_t>(a) & 0xFFFFFFFFULL);
+  mix_b((static_cast<uint64_t>(a) >> 32) & 0xFFFFFFFFULL);
+  mix_b(static_cast<uint64_t>(b) & 0xFFFFFFFFULL);
+  mix_b((static_cast<uint64_t>(b) >> 32) & 0xFFFFFFFFULL);
+  for (unsigned char c : label) mix_b(c);
+  return h;
+}
+
+float AppUI::tween(uint64_t key, float target, float speed) {
+  auto& a = anims_[key];
+  if (!a.init) {
+    a.val = target;
+    a.vel = 0.0f;
+    a.init = true;
+    return target;
+  }
+  float diff = target - a.val;
+  if (std::fabs(diff) <= 0.002f) {
+    a.val = target;
+    return target;
+  }
+  float factor = 1.0f - std::exp(-dt_ * speed);
+  a.val += diff * factor;
+  any_anim_active_ = true;
+  return a.val;
+}
+
+float AppUI::spring(uint64_t key, float target, float stiffness, float damping) {
+  auto& a = anims_[key];
+  if (!a.init) {
+    a.val = target;
+    a.vel = 0.0f;
+    a.init = true;
+    return target;
+  }
+  float diff = target - a.val;
+  if (std::fabs(diff) <= 0.002f && std::fabs(a.vel) <= 0.01f) {
+    a.val = target;
+    a.vel = 0.0f;
+    return target;
+  }
+  // Sub-stepped semi-implicit Euler for rock-solid stability at any frame rate
+  float step = std::min(dt_, 0.033f);
+  int sub = 2;
+  float h = step / static_cast<float>(sub);
+  for (int i = 0; i < sub; ++i) {
+    float acc = stiffness * (target - a.val) - damping * a.vel;
+    a.vel += acc * h;
+    a.val += a.vel * h;
+  }
+  any_anim_active_ = true;
+  return a.val;
 }
 
 AppUI::~AppUI() {
   shutdown();
 }
 
-bool AppUI::init(int width, int height) {
+bool AppUI::init(int width, int height, bool skip_auto_connect) {
   if (!renderer_.init(hwnd_, width, height)) return false;
   wgc_ = new capture::WgcCapture(renderer_.d3d_device(), renderer_.d3d_context());
   mem_mb_ = util::process_memory_mb();
   cpu_pct_ = util::process_cpu_percent();
+  if (skip_auto_connect) {
+    view_ = View::Setup;
+    return true;
+  }
   if (!config_.server_url.empty()) {
     connect_server(config_.server_url);
   } else {
     view_ = View::Setup;
     focused_input_ = "server";
   }
+  wchar_t env_buf[16]{};
+  DWORD env_n = GetEnvironmentVariableW(L"PIIK_DISABLE_UPDATE", env_buf, 16);
+  bool disable_upd = env_n > 0 && (wcscmp(env_buf, L"1") == 0 || _wcsicmp(env_buf, L"true") == 0);
+  if (!disable_upd) {
+    check_update(false);
+  }
   return true;
+}
+
+void AppUI::load_demo_view(const std::string& view_name) {
+  any_provider_configured_ = true;
+  for (bool& b : providers_configured_) b = true;
+  config_.username = "此恨绵绵无绝期";
+  auto fill_status = [&] {
+    status_.loaded = true;
+    status_.updated_at = "2026-12-21T10:30:00Z";
+    status_.cache_seconds = 60;
+    for (int i = 0; i < 4; ++i) {
+      auto& u = status_.providers[i];
+      u.status = "ok";
+      u.has_remaining = true;
+      u.has_total = true;
+      u.remaining = i == 0 ? 8420 : (i == 1 ? 9950 : (i == 2 ? 420 : 6200));
+      u.total = 10000;
+      u.local_used = i == 0 ? 1580 : (i == 1 ? 50 : (i == 2 ? 9580 : 3800));
+      u.basis = "按本月本地房间时长与服务商账单估算。";
+      u.has_supplier = true;
+      u.supplier_status = "ok";
+      u.supplier_kind = (i == 3) ? "console_quota" : "usage_estimate";
+      u.supplier_has_remaining = true;
+      u.supplier_has_total = true;
+      u.supplier_has_used = true;
+      u.supplier_total = 10000;
+      u.supplier_remaining = u.remaining;
+      u.supplier_used = u.local_used;
+      u.from = "2026-12-01";
+      u.to = "2026-12-21";
+      u.delay_hours = (i == 3) ? -1 : 2;
+    }
+  };
+  if (view_name == "auth") {
+    auth_user_ = "admin";
+    auth_pass_ = "••••••••";
+    view_ = View::Auth;
+  } else if (view_name == "welcome") {
+    name_input_ = "";
+    view_ = View::Welcome;
+  } else if (view_name == "status" || view_name == "status-dark") {
+    if (view_name == "status-dark") config_.dark_theme = true;
+    fill_status();
+    status_return_view_ = View::Lobby;
+    view_ = View::Status;
+  } else if (view_name == "lobby" || view_name == "lobby-dark") {
+    if (view_name == "lobby-dark") config_.dark_theme = true;
+    rooms_.clear();
+    Room r;
+    r.id = "0f3d398ca83d";
+    r.name = "work";
+    r.description = "欢迎加入，一起分享屏幕。";
+    r.provider = "volc";
+    r.online_count = 2;
+    r.is_owner = true;
+    rooms_.push_back(r);
+    view_ = View::Lobby;
+  } else if (view_name == "lobby-empty") {
+    rooms_.clear();
+    view_ = View::Lobby;
+  } else if (view_name == "room" || view_name == "room-dark" || view_name == "room-wide" ||
+             view_name == "room-sharing" || view_name == "room-connecting" || view_name == "room-invite") {
+    if (view_name == "room-dark") config_.dark_theme = true;
+    config_.prefs.wide = (view_name == "room-wide");
+    wide_t_ = config_.prefs.wide ? 1.0f : 0.0f;
+    current_room_.id = "0f3d398ca83d";
+    current_room_.name = "work";
+    current_room_.description = "每个人都可以分享，点击成员切换观看。";
+    current_room_.provider = "volc";
+    current_room_.is_owner = true;
+    config_.server_url = "https://share.nth2miss.cn";
+    my_uid_ = 2;
+    selected_uid_ = 1;
+    rtc_connected_ = (view_name != "room-connecting");
+    rtc_connecting_ = (view_name == "room-connecting");
+    sharing_ = (view_name == "room-sharing");
+    invite_popover_open_ = (view_name == "room-invite");
+    participants_.clear();
+    participants_.push_back({1, "work", true, true, true, "s1"});
+    participants_.push_back({2, "此恨绵绵无绝期", sharing_, false, sharing_, sharing_ ? "s2" : ""});
+    view_ = View::Room;
+  } else if (view_name == "settings" || view_name == "settings-dark" || view_name == "settings-hd" ||
+             view_name == "settings-expanded" || view_name == "settings-sound") {
+    load_demo_view(view_name == "settings-dark" ? "room-dark" : "room");
+    draft_prefs_ = config_.prefs;
+    settings_tab_ = (view_name == "settings-sound") ? 1 : 0;
+    settings_details_open_ = (view_name == "settings-expanded" || view_name == "settings-hd");
+    if (view_name == "settings-hd") {
+      draft_prefs_.resolution = "1080";
+      draft_prefs_.fps = 30;
+      draft_prefs_.bitrate = 5000;
+      draft_prefs_.bitrate_mode = "auto";
+    }
+    modal_ = Modal::Settings;
+  } else if (view_name == "connection" || view_name == "connection-dark") {
+    load_demo_view(view_name == "connection-dark" ? "room-dark" : "room");
+    sharing_ = true;
+    local_stats_.width = 1920; local_stats_.height = 1080;
+    local_stats_.capture_fps = 60; local_stats_.send_fps = 59.8; local_stats_.encoder_fps = 60;
+    local_stats_.codec_type = 1; local_stats_.encode_time_ms = 3;
+    local_stats_.send_bitrate = 15800000; local_stats_.rtt_ms = 18;
+    local_stats_.d3d11_zero_copy = true;
+    modal_ = Modal::Connection;
+  } else if (view_name == "create" || view_name == "create-dark" || view_name == "edit") {
+    load_demo_view(view_name == "create-dark" ? "lobby-dark" : "lobby");
+    edit_provider_ = "volc";
+    if (view_name == "edit") {
+      load_demo_view("room");
+      edit_name_ = current_room_.name;
+      edit_desc_ = current_room_.description;
+      modal_ = Modal::EditRoom;
+    } else {
+      fill_status();
+      modal_ = Modal::CreateRoom;
+    }
+  } else if (view_name == "join") {
+    load_demo_view("lobby");
+    invite_input_ = "https://share.nth2miss.cn/#room=0f3d398ca83d";
+    modal_ = Modal::JoinInvite;
+  } else if (view_name == "capture" || view_name == "capture-dark" || view_name == "capture-screen") {
+    load_demo_view(view_name == "capture-dark" ? "room-dark" : "room");
+    sources_.sources.clear();
+    DesktopSource s1; s1.id = "w1"; s1.kind = "window"; s1.name = "Apex Legends"; s1.pid = 1001;
+    DesktopSource s2; s2.id = "w2"; s2.kind = "window"; s2.name = "Visual Studio Code"; s2.pid = 1002;
+    DesktopSource s3; s3.id = "w3"; s3.kind = "window"; s3.name = "Chrome - Piik-RTC"; s3.pid = 1003; s3.minimized = true;
+    DesktopSource s4; s4.id = "m1"; s4.kind = "screen"; s4.name = "屏幕 1"; s4.screen_index = 0;
+    DesktopSource s5; s5.id = "m2"; s5.kind = "screen"; s5.name = "屏幕 2"; s5.screen_index = 1;
+    sources_.sources = {s1, s2, s3, s4, s5};
+    sources_.apps.clear();
+    sources_.apps.push_back({2001, "KOOK", "kook.exe", "KOOK", true, 1});
+    sources_.apps.push_back({2002, "Oopz", "oopz.exe", "Oopz", true, 1});
+    sources_.apps.push_back({1001, "Apex Legends", "r5apex.exe", "Apex Legends", false, 1});
+    picker_filter_pid_ = 2001;
+    picker_tab_ = (view_name == "capture-screen") ? "screen" : "window";
+    picker_selected_id_ = (view_name == "capture-screen") ? "m1" : "w1";
+    modal_ = Modal::CapturePicker;
+  } else if (view_name == "lobby-multi") {
+    load_demo_view("lobby");
+    for (int i = 2; i <= 8; ++i) {
+      Room r;
+      r.id = "room-" + std::to_string(i);
+      r.name = "客厅 " + std::to_string(i);
+      r.description = (i % 2 == 0) ? "一起看比赛，欢迎随时共享。" : "写代码摸鱼房间。";
+      r.provider = (i % 4 == 0) ? "volc2" : "volc";
+      r.online_count = i;
+      rooms_.push_back(r);
+    }
+    lobby_scroll_ = 0.0f;
+  } else if (view_name == "members") {
+    load_demo_view("room");
+    modal_ = Modal::Members;
+  } else if (view_name == "help" || view_name == "help-open") {
+    load_demo_view("lobby");
+    show_troubleshoot_ = (view_name == "help-open");
+    modal_ = Modal::Help;
+  } else if (view_name == "remove") {
+    load_demo_view("lobby");
+    removing_room_ = rooms_.front();
+    modal_ = Modal::RemoveRoom;
+  } else if (view_name == "update" || view_name == "update-available" || view_name == "update-error") {
+    load_demo_view("lobby");
+    if (view_name == "update-available") {
+      update_kind_ = UpdateDialogKind::Available;
+      update_latest_version_ = "1.2.9";
+      update_download_url_ = "https://github.com/Nth2Miss/Piik-RTC/releases/latest";
+    } else if (view_name == "update-error") {
+      update_kind_ = UpdateDialogKind::Error;
+      update_error_ = "无法访问 GitHub Releases（HTTP 403），请稍后重试。";
+    } else {
+      update_kind_ = UpdateDialogKind::Latest;
+      update_latest_version_ = PIIK_APP_VERSION;
+    }
+    modal_ = Modal::Update;
+  } else {
+    view_ = View::Setup;
+  }
+  theme_t_ = config_.dark_theme ? 1.0f : 0.0f;
+  active_theme_ = Theme::lerp(light_theme_, dark_theme_, theme_t_);
+  mark_dirty();
+}
+
+bool AppUI::save_screenshot(const std::wstring& path) {
+  theme_t_ = config_.dark_theme ? 1.0f : 0.0f;
+  active_theme_ = Theme::lerp(light_theme_, dark_theme_, theme_t_);
+  modal_anim_t_ = 1.0f;
+  prev_modal_ = modal_;
+  brand_anim_sec_ = 2.0f;
+  crt_anim_t_ = 1.0f;
+  render();
+  return renderer_.save_backbuffer_png(path);
 }
 
 void AppUI::shutdown() {
@@ -196,21 +531,170 @@ void AppUI::show_notice(const std::string& msg, bool error) {
   notice_msg_ = msg;
   notice_error_ = error;
   notice_until_ms_ = util::now_ms() + 8000;
+  notice_anim_t_ = 0.0f;
   mark_dirty();
 }
 
 void AppUI::tick() {
   drain_ui_queue();
   int64_t now = util::now_ms();
-  anim_time_ += 0.016f;
+  LARGE_INTEGER qpc{};
+  QueryPerformanceCounter(&qpc);
+  if (qpc_freq_ > 0 && last_qpc_ > 0) {
+    dt_ = std::clamp(static_cast<float>(qpc.QuadPart - last_qpc_) / static_cast<float>(qpc_freq_), 0.001f, 0.05f);
+  } else {
+    dt_ = 0.016f;
+  }
+  last_qpc_ = qpc.QuadPart;
+  anim_time_ += dt_;
 
-  if (!notice_msg_.empty() && now >= notice_until_ms_) {
-    notice_msg_.clear();
+  // Theme smooth 300ms crossfade
+  float theme_target = config_.dark_theme ? 1.0f : 0.0f;
+  if (std::fabs(theme_target - theme_t_) > 0.002f) {
+    theme_t_ += (theme_target - theme_t_) * (1.0f - std::exp(-dt_ * 12.0f));
+    if (std::fabs(theme_target - theme_t_) <= 0.002f) theme_t_ = theme_target;
+    active_theme_ = Theme::lerp(light_theme_, dark_theme_, theme_t_);
     mark_dirty();
   }
 
-  // Keep animations alive when connecting / loading
-  if (rtc_connecting_ || sources_loading_ || (!active_remote_stream_.empty() && !paused_) || (sharing_ && selected_uid_ == my_uid_ && !paused_)) {
+  // View transition triggers one-shot BrandMark wink animation
+  if (view_ != prev_view_) {
+    prev_view_ = view_;
+    brand_anim_sec_ = 0.0f;
+    mark_dirty();
+  }
+  if (brand_anim_sec_ < 1.65f) {
+    brand_anim_sec_ += dt_;
+    mark_dirty();
+  }
+
+  // Modal pop-in spring
+  if (modal_ != prev_modal_) {
+    prev_modal_ = modal_;
+    modal_anim_t_ = (modal_ != Modal::None) ? 0.0f : 1.0f;
+    modal_scroll_ = 0.0f;
+    target_modal_scroll_ = 0.0f;
+    max_modal_scroll_ = 0.0f;
+    if (modal_ != Modal::None) invite_popover_open_ = false;
+    mark_dirty();
+  }
+  if (modal_ != Modal::None && modal_anim_t_ < 0.998f) {
+    modal_anim_t_ += (1.0f - modal_anim_t_) * (1.0f - std::exp(-dt_ * 20.0f));
+    if (modal_anim_t_ >= 0.998f) modal_anim_t_ = 1.0f;
+    mark_dirty();
+  }
+
+  // TV CRT unfold when video stream turns on
+  bool has_vid = renderer_.has_video();
+  if (has_vid && !prev_has_video_) {
+    crt_anim_t_ = 0.0f;
+    mark_dirty();
+  }
+  prev_has_video_ = has_vid;
+  if (has_vid && crt_anim_t_ < 0.998f) {
+    crt_anim_t_ = std::min(1.0f, crt_anim_t_ + dt_ / 0.36f);
+    mark_dirty();
+  }
+
+  // Smooth 240ms ease-out transition for Wide/Theater mode (.lr-tv transition: width 240ms ease-out)
+  float wide_target = config_.prefs.wide ? 1.0f : 0.0f;
+  if (std::fabs(wide_target - wide_t_) > 0.002f) {
+    wide_t_ += (wide_target - wide_t_) * (1.0f - std::exp(-dt_ * 14.0f));
+    if (std::fabs(wide_target - wide_t_) <= 0.002f) wide_t_ = wide_target;
+    mark_dirty();
+  }
+
+  // Toast slide-in / fade-out animation
+  if (!notice_msg_.empty()) {
+    int64_t rem = notice_until_ms_ - now;
+    if (rem <= 0) {
+      notice_msg_.clear();
+      notice_anim_t_ = 0.0f;
+      mark_dirty();
+    } else if (rem < 260) {
+      notice_anim_t_ = std::clamp(static_cast<float>(rem) / 260.0f, 0.0f, 1.0f);
+      mark_dirty();
+    } else if (notice_anim_t_ < 0.998f) {
+      notice_anim_t_ += (1.0f - notice_anim_t_) * (1.0f - std::exp(-dt_ * 18.0f));
+      if (notice_anim_t_ >= 0.998f) notice_anim_t_ = 1.0f;
+      mark_dirty();
+    }
+  }
+
+  // Smooth scroll easing (strictly clamped to [0, max_*_scroll_])
+  target_lobby_scroll_ = std::clamp(target_lobby_scroll_, 0.0f, max_lobby_scroll_);
+  if (std::fabs(target_lobby_scroll_ - lobby_scroll_) > 0.25f) {
+    lobby_scroll_ += (target_lobby_scroll_ - lobby_scroll_) * (1.0f - std::exp(-dt_ * 18.0f));
+    mark_dirty();
+  } else {
+    lobby_scroll_ = target_lobby_scroll_;
+  }
+  target_picker_scroll_ = std::clamp(target_picker_scroll_, 0.0f, max_picker_scroll_);
+  if (std::fabs(target_picker_scroll_ - picker_scroll_) > 0.25f) {
+    picker_scroll_ += (target_picker_scroll_ - picker_scroll_) * (1.0f - std::exp(-dt_ * 18.0f));
+    mark_dirty();
+  } else {
+    picker_scroll_ = target_picker_scroll_;
+  }
+  target_status_scroll_ = std::clamp(target_status_scroll_, 0.0f, max_status_scroll_);
+  if (std::fabs(target_status_scroll_ - status_scroll_) > 0.25f) {
+    status_scroll_ += (target_status_scroll_ - status_scroll_) * (1.0f - std::exp(-dt_ * 18.0f));
+    mark_dirty();
+  } else {
+    status_scroll_ = target_status_scroll_;
+  }
+  target_modal_scroll_ = std::clamp(target_modal_scroll_, 0.0f, max_modal_scroll_);
+  if (std::fabs(target_modal_scroll_ - modal_scroll_) > 0.25f) {
+    modal_scroll_ += (target_modal_scroll_ - modal_scroll_) * (1.0f - std::exp(-dt_ * 18.0f));
+    mark_dirty();
+  } else {
+    modal_scroll_ = target_modal_scroll_;
+  }
+
+  // Hover tooltip delay (260ms intent delay) + 160ms fade-in/out (.lr-comic-tip)
+  {
+    std::string found_tip;
+    D2D1_RECT_F found_rect{};
+    bool found_below = false;
+    if (!mouse_down_) {
+      for (auto it = tooltips_.rbegin(); it != tooltips_.rend(); ++it) {
+        if (pt_in_rect(mouse_x_, mouse_y_, it->rect)) {
+          found_tip = it->text;
+          found_rect = it->rect;
+          found_below = it->below;
+          break;
+        }
+      }
+    }
+    if (!found_tip.empty()) {
+      if (found_tip == hover_tip_text_) {
+        hover_tip_sec_ += dt_;
+        hover_tip_rect_ = found_rect;
+        hover_tip_below_ = found_below;
+      } else {
+        hover_tip_text_ = found_tip;
+        hover_tip_rect_ = found_rect;
+        hover_tip_below_ = found_below;
+        hover_tip_sec_ = 0.0f;
+      }
+      if (hover_tip_sec_ < 0.30f) mark_dirty();
+    } else {
+      hover_tip_sec_ = 0.0f;
+      if (tip_alpha_ <= 0.01f) hover_tip_text_.clear();
+    }
+    float target_tip = (!found_tip.empty() && hover_tip_sec_ >= 0.26f) ? 1.0f : 0.0f;
+    if (std::fabs(target_tip - tip_alpha_) > 0.005f) {
+      tip_alpha_ += (target_tip - tip_alpha_) * (1.0f - std::exp(-dt_ * 18.0f));
+      if (std::fabs(target_tip - tip_alpha_) <= 0.005f) tip_alpha_ = target_tip;
+      mark_dirty();
+    }
+  }
+
+  // Keep animations alive when springs are moving, living pawns are visible, connecting, or video playing
+  if (any_anim_active_ || view_ == View::Room || rtc_connecting_ || sources_loading_ ||
+      !focused_input_.empty() ||
+      (!active_remote_stream_.empty() && !paused_) ||
+      (sharing_ && selected_uid_ == my_uid_ && !paused_)) {
     mark_dirty();
   }
 
@@ -371,6 +855,8 @@ void AppUI::confirm_name() {
       config_.save();
       view_ = View::Lobby;
       focused_input_.clear();
+      lobby_scroll_ = 0.0f;
+      target_lobby_scroll_ = 0.0f;
       refresh_rooms();
     });
   }).detach();
@@ -392,7 +878,8 @@ void AppUI::refresh_rooms() {
         return;
       }
       rooms_.clear();
-      const auto& arr = resp.json()["rooms"].as_array();
+      json::Value parsed = resp.json();
+      const auto& arr = parsed["rooms"].as_array();
       for (const auto& item : arr) rooms_.push_back(parse_room(item));
       mark_dirty();
     });
@@ -416,6 +903,14 @@ void AppUI::refresh_service_status() {
       status_.cache_seconds = j["cacheSeconds"].as_int(60);
       status_.loaded = true;
       status_.error = false;
+      if (modal_ == Modal::CreateRoom && status_.find(edit_provider_).is_low_balance()) {
+        for (int i = 0; i < 4; ++i) {
+          if (providers_configured_[i] && !status_.providers[i].is_low_balance()) {
+            edit_provider_ = kProviderOrder[i];
+            break;
+          }
+        }
+      }
       mark_dirty();
     });
   }).detach();
@@ -659,6 +1154,7 @@ void AppUI::remove_room(const Room& room) {
 }
 
 void AppUI::leave_room() {
+  if (fullscreen_) on_fullscreen_toggle();
   stop_share();
   ws_.disconnect();
   volc_.leave();
@@ -673,6 +1169,11 @@ void AppUI::leave_room() {
   selected_uid_ = 0;
   view_ = View::Lobby;
   modal_ = Modal::None;
+  invite_popover_open_ = false;
+  lobby_scroll_ = 0.0f;
+  target_lobby_scroll_ = 0.0f;
+  focused_input_.clear();
+  focused_select_all_ = false;
   if (!room_id.empty() && !skey.empty()) {
     std::thread([this, room_id, skey] {
       json::Value body = json::Value::object();
@@ -695,6 +1196,7 @@ void AppUI::open_capture_picker() {
   picker_filter_voice_ = config_.prefs.filter_voice;
   picker_filter_dropdown_open_ = false;
   picker_scroll_ = 0.0f;
+  target_picker_scroll_ = 0.0f;
   if (current_room_.provider == "zego" && (picker_res_ == "1440" || picker_res_ == "native")) picker_res_ = "1080";
   modal_ = Modal::CapturePicker;
   refresh_sources();
@@ -762,9 +1264,9 @@ void AppUI::start_share(const CaptureSelection& sel) {
         if (!accepted && volc_.needs_bgra_fallback() && wgc_) {
           wgc_->set_readback_enabled(true);
         }
-        // Only render local preview if window is visible and user is viewing themselves
-        if (!paused_ && selected_uid_ == my_uid_ && !IsIconic(hwnd_) && !is_nv12) {
-          renderer_.update_local_texture(tex, w, h);
+        // Render local preview (both NV12 and BGRA) directly on GPU when visible and viewing self
+        if (!paused_ && selected_uid_ == my_uid_ && !IsIconic(hwnd_)) {
+          renderer_.update_local_texture(tex, w, h, is_nv12);
           dirty_.store(true);
         }
       },
@@ -815,6 +1317,10 @@ void AppUI::start_share(const CaptureSelection& sel) {
   if (selected_uid_ == 0) selected_uid_ = my_uid_;
   send_presence();
   modal_ = Modal::None;
+  // Release picker thumbnails while sharing to keep RAM low during gameplay
+  sources_.sources.clear();
+  sources_.apps.clear();
+  renderer_.clear_bitmap_cache();
   show_notice("已开始原生显卡硬编共享（" + sel.name + "）。");
   mark_dirty();
 }
@@ -933,20 +1439,72 @@ void AppUI::export_diagnostics() {
 }
 
 void AppUI::check_update(bool manual) {
+  if (manual) {
+    update_kind_ = UpdateDialogKind::Checking;
+    update_error_.clear();
+    modal_ = Modal::Update;
+    mark_dirty();
+  }
   std::thread([this, manual] {
-    auto resp = http_.get_external("https://api.github.com/repos/Nth2Miss/Piik-RTC/releases/latest");
-    if (shutting_down_.load()) return;
-    post_ui([this, manual, resp] {
+    struct Probe {
+      const char* url;
+      int timeout_ms;
+      enum Kind { Api, Manifest, Atom } kind;
+    };
+    static const Probe kRoutes[] = {
+        {"https://gh-proxy.org/https://api.github.com/repos/Nth2Miss/Piik-RTC/releases/latest", 4500, Probe::Api},
+        {"https://gh-proxy.org/https://github.com/Nth2Miss/Piik-RTC/releases/latest/download/version.json", 6000, Probe::Manifest},
+        {"https://v4.gh-proxy.org/https://github.com/Nth2Miss/Piik-RTC/releases/latest/download/version.json", 6000, Probe::Manifest},
+        {"https://gh-proxy.com/https://github.com/Nth2Miss/Piik-RTC/releases/latest/download/version.json", 6000, Probe::Manifest},
+        {"https://ghproxy.net/https://github.com/Nth2Miss/Piik-RTC/releases/latest/download/version.json", 6000, Probe::Manifest},
+        {"https://api.github.com/repos/Nth2Miss/Piik-RTC/releases/latest", 5000, Probe::Api},
+        {"https://github.com/Nth2Miss/Piik-RTC/releases/latest/download/version.json", 6000, Probe::Manifest},
+        {"https://github.com/Nth2Miss/Piik-RTC/releases.atom", 7000, Probe::Atom},
+    };
+    std::string found_tag;
+    std::string dl_url = "https://github.com/Nth2Miss/Piik-RTC/releases/latest";
+    std::string last_err;
+    for (const auto& route : kRoutes) {
+      if (shutting_down_.load()) return;
+      auto resp = http_.get_external(route.url, route.timeout_ms);
       if (!resp.ok()) {
-        if (manual) show_notice("检查更新失败：" + resp.error, true);
+        if (!resp.error.empty()) last_err = resp.error;
+        continue;
+      }
+      if (route.kind == Probe::Atom) {
+        found_tag = extract_atom_latest_tag(resp.body);
+      } else {
+        auto j = resp.json();
+        std::string raw = route.kind == Probe::Api ? j["tag_name"].str() : j["version"].str();
+        found_tag = extract_version_token(raw);
+        if (route.kind == Probe::Api && j.has("html_url") && j["html_url"].is_string()) {
+          dl_url = j["html_url"].str();
+        }
+      }
+      if (!found_tag.empty()) break;
+      last_err = "发布元数据解析失败";
+    }
+    if (shutting_down_.load()) return;
+    post_ui([this, manual, found_tag, dl_url, last_err] {
+      if (found_tag.empty()) {
+        update_error_ = last_err.empty() ? "无法获取最新版本信息，请检查网络或稍后重试。" : last_err;
+        if (manual) {
+          update_kind_ = UpdateDialogKind::Error;
+          modal_ = Modal::Update;
+          mark_dirty();
+        }
         return;
       }
-      std::string tag = resp.json()["tag_name"].str();
-      if (!tag.empty() && tag[0] == 'v') tag = tag.substr(1);
-      if (tag.empty() || tag == PIIK_APP_VERSION) {
-        if (manual) show_notice("当前已是最新版本 v" PIIK_APP_VERSION "。");
-      } else {
-        show_notice("发现新版本 v" + tag + "（当前 v" PIIK_APP_VERSION "），可前往 GitHub Releases 下载。");
+      update_latest_version_ = found_tag;
+      update_download_url_ = dl_url;
+      if (compare_semver(found_tag, PIIK_APP_VERSION) > 0) {
+        update_kind_ = UpdateDialogKind::Available;
+        modal_ = Modal::Update;
+        mark_dirty();
+      } else if (manual) {
+        update_kind_ = UpdateDialogKind::Latest;
+        modal_ = Modal::Update;
+        mark_dirty();
       }
     });
   }).detach();
@@ -1014,29 +1572,53 @@ void AppUI::add_hit(const D2D1_RECT_F& r, std::function<void()> fn) {
   hits_.push_back({r, std::move(fn), false, "", true});
 }
 
-void AppUI::draw_button(const D2D1_RECT_F& r, const std::string& label, Icon icon, bool primary, bool danger, bool quiet, bool disabled, std::function<void()> fn, bool compact) {
+void AppUI::add_tooltip(const D2D1_RECT_F& r, const std::string& text, bool below) {
+  if (!text.empty()) tooltips_.push_back({r, text, below});
+}
+
+void AppUI::draw_active_tooltip() {
+  if (tip_alpha_ <= 0.01f || hover_tip_text_.empty()) return;
+  renderer_.draw_tooltip(hover_tip_rect_, hover_tip_text_, tip_alpha_, hover_tip_below_, theme());
+}
+
+void AppUI::draw_button(const D2D1_RECT_F& r, const std::string& label, Icon icon, bool primary, bool danger, bool quiet, bool disabled, std::function<void()> fn, bool compact, bool quiet_ink) {
   const Theme& t = theme();
   bool hover = !disabled && pt_in_rect(mouse_x_, mouse_y_, r);
+  bool pressed = hover && mouse_down_;
+  uint64_t kh = anim_key("btnh", static_cast<int64_t>(std::lround(r.left)), static_cast<int64_t>(std::lround(r.top)), label);
+  uint64_t kbg = anim_key("btbg", static_cast<int64_t>(std::lround(r.left)), static_cast<int64_t>(std::lround(r.top)), label);
+  uint64_t kp = anim_key("btnp", static_cast<int64_t>(std::lround(r.left)), static_cast<int64_t>(std::lround(r.top)), label);
+  float ht = spring(kh, hover ? 1.0f : 0.0f, 340.0f, 22.0f);
+  float bg_t = tween(kbg, hover ? 1.0f : 0.0f, 24.0f);
+  float pt_v = tween(kp, pressed ? 1.0f : 0.0f, 32.0f);
+
   float h = r.bottom - r.top;
-  float rad = h * 0.5f;
+  float rad = quiet ? 12.0f : h * 0.5f;
   D2D1_RECT_F dr = r;
-  if (hover) { dr.top -= 1.5f; dr.bottom -= 1.5f; }
+  float dy_off = -2.0f * ht + (quiet ? 2.5f : 4.0f) * pt_v;
+  dr.top += dy_off;
+  dr.bottom += dy_off;
 
-  D2D1_COLOR_F bg = primary ? t.primary : danger ? t.danger : quiet ? D2D1::ColorF(0, 0, 0, 0) : t.paper;
-  D2D1_COLOR_F fg = primary ? t.primary_ink : danger ? hex(0xFFFFFF) : t.ink;
-  D2D1_COLOR_F edge = primary ? t.primary : danger ? t.danger : t.control_edge;
-  if (hover && !primary && !danger) bg = t.control_hover;
-  if (hover && primary) bg = mix(t.primary, hex(0x000000), 0.88f);
-  if (disabled) { bg.a *= 0.5f; fg.a *= 0.5f; edge.a *= 0.5f; }
+  D2D1_COLOR_F hover_bg = primary ? mix(t.primary, hex(0x000000), 0.88f)
+                        : danger ? mix(t.danger, t.paper, 0.10f)
+                                 : t.control_hover;
+  D2D1_COLOR_F base_bg = primary ? t.primary : quiet ? D2D1::ColorF(hover_bg.r, hover_bg.g, hover_bg.b, 0.0f) : t.paper;
+  D2D1_COLOR_F bg = mix(hover_bg, base_bg, bg_t);
+  D2D1_COLOR_F quiet_fg = quiet_ink ? t.ink : mix(t.ink, t.muted, bg_t);
+  D2D1_COLOR_F danger_fg = quiet ? t.danger : mix(t.danger, t.ink, 0.70f);
+  D2D1_COLOR_F fg = primary ? t.primary_ink : danger ? danger_fg : (quiet ? quiet_fg : t.ink);
+  D2D1_COLOR_F edge = primary ? bg : danger ? t.danger : mix(t.ink, t.control_edge, bg_t);
+  if (disabled) { bg.a *= 0.45f; fg.a *= 0.45f; edge.a *= 0.45f; }
 
-  if (!quiet && !disabled) {
-    renderer_.fill_round(D2D1::RectF(dr.left, dr.top + 3.0f, dr.right, dr.bottom + 3.0f), rad, t.surface_shade);
+  float shadow_y = 3.0f * (1.0f - pt_v);
+  if (!quiet && !disabled && shadow_y > 0.2f) {
+    renderer_.fill_round(D2D1::RectF(dr.left, dr.top + shadow_y, dr.right, dr.bottom + shadow_y), rad, t.surface_shade);
   }
   if (bg.a > 0.01f) renderer_.fill_round(dr, rad, bg);
-  if (!quiet) renderer_.stroke_round(dr, rad, edge, primary || danger ? 1.5f : 1.6f);
+  if (!quiet) renderer_.stroke_round(dr, rad, edge, 2.0f);
 
-  float font_sz = compact ? 12.0f : 13.0f;
-  float icon_sz = compact ? 15.0f : 16.0f;
+  float font_sz = compact ? 12.5f : 13.0f;
+  float icon_sz = compact ? 16.0f : 17.0f;
   float cx = (dr.left + dr.right) * 0.5f;
   float cy = (dr.top + dr.bottom) * 0.5f;
 
@@ -1058,13 +1640,21 @@ void AppUI::draw_button(const D2D1_RECT_F& r, const std::string& label, Icon ico
 void AppUI::draw_icon_btn(const D2D1_RECT_F& r, Icon icon, bool active, bool disabled, std::function<void()> fn, bool dark_overlay) {
   const Theme& t = theme();
   bool hover = !disabled && pt_in_rect(mouse_x_, mouse_y_, r);
+  bool pressed = hover && mouse_down_;
+  float ht = tween(anim_key("icnh", static_cast<int64_t>(std::lround(r.left)) * 31 + static_cast<int64_t>(icon), static_cast<int64_t>(std::lround(r.top))), hover ? 1.0f : 0.0f, 20.0f);
+  float pt_v = tween(anim_key("icnp", static_cast<int64_t>(std::lround(r.left)) * 31 + static_cast<int64_t>(icon), static_cast<int64_t>(std::lround(r.top))), pressed ? 1.0f : 0.0f, 30.0f);
   float rad = 10.0f;
-  D2D1_COLOR_F bg = dark_overlay ? (active ? hex(0xFFFFFF, 0.28f) : hover ? hex(0xFFFFFF, 0.20f) : hex(0xFFFFFF, 0.12f))
-                                 : (active ? t.control_selected : hover ? t.control_hover : D2D1::ColorF(0, 0, 0, 0));
-  D2D1_COLOR_F fg = dark_overlay ? hex(0xFFFFFF) : (active ? t.control_selected_ink : t.ink);
-  if (disabled) fg.a *= 0.4f;
-  if (bg.a > 0.01f) renderer_.fill_round(r, rad, bg);
-  renderer_.draw_icon(icon, (r.left + r.right) * 0.5f, (r.top + r.bottom) * 0.5f, 16.0f, fg, 1.85f);
+  D2D1_RECT_F dr{r.left, r.top + pt_v * 1.2f, r.right, r.bottom + pt_v * 1.2f};
+  // Exact match to Web .sw-playback .lr-btn.is-quiet: transparent at rest, translucent highlight on hover/active
+  D2D1_COLOR_F bg = dark_overlay
+                        ? (active ? hex(0xFFFFFF, 0.24f) : (ht > 0.01f ? hex(0xFFFFFF, 0.14f * ht) : D2D1::ColorF(0, 0, 0, 0)))
+                        : (active ? t.control_selected : D2D1::ColorF(t.control_hover.r, t.control_hover.g, t.control_hover.b, ht));
+  D2D1_COLOR_F fg = dark_overlay
+                        ? hex(0xFFFFFF, active ? 0.98f : (0.68f + 0.30f * ht))
+                        : (active ? t.control_selected_ink : t.ink);
+  if (disabled) fg.a *= 0.42f;
+  if (bg.a > 0.005f) renderer_.fill_round(dr, rad, bg);
+  renderer_.draw_icon(icon, (dr.left + dr.right) * 0.5f, (dr.top + dr.bottom) * 0.5f, 16.0f, fg, dark_overlay ? 1.65f : 1.85f);
   if (!disabled && fn) add_hit(r, std::move(fn));
 }
 
@@ -1076,7 +1666,7 @@ void AppUI::draw_input(const std::string& id, const D2D1_RECT_F& r, std::string&
     renderer_.stroke_round(D2D1::RectF(r.left - 3, r.top - 3, r.right + 3, r.bottom + 3), rad + 3, hex(0x3478E5, 0.35f), 3.0f);
   }
   renderer_.fill_round(r, rad, t.paper);
-  renderer_.stroke_round(r, rad, focused ? t.action : t.control_edge, 1.8f);
+  renderer_.stroke_round(r, rad, focused ? t.action : t.control_edge, 2.0f);
 
   float tx = r.left + 14.0f;
   if (icon != Icon::None) {
@@ -1090,6 +1680,10 @@ void AppUI::draw_input(const std::string& id, const D2D1_RECT_F& r, std::string&
   }
   D2D1_RECT_F tr{tx, r.top + (multiline ? 10.0f : 0.0f), r.right - 14.0f, r.bottom - (multiline ? 10.0f : 0.0f)};
   renderer_.set_clip(tr);
+  if (focused && focused_select_all_ && !shown.empty()) {
+    float sw = std::min(tr.right - tr.left, renderer_.measure_text_width(shown, 14.0f));
+    renderer_.fill_round(D2D1::RectF(tr.left, (tr.top + tr.bottom) * 0.5f - 10.0f, tr.left + sw + 2.0f, (tr.top + tr.bottom) * 0.5f + 10.0f), 3.0f, hex(0x3478E5, t.dark ? 0.42f : 0.22f));
+  }
   if (shown.empty()) {
     renderer_.draw_text(placeholder, tr, mix(t.muted, t.paper, 0.65f), 14.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, !multiline);
   } else {
@@ -1105,97 +1699,242 @@ void AppUI::draw_input(const std::string& id, const D2D1_RECT_F& r, std::string&
 
   if (focused) focused_rect_ = r;
   inputs_.push_back({id, value, placeholder, password, multiline, max_len, r});
-  hits_.push_back({r, [this, id] { focused_input_ = id; mark_dirty(); }, true, id, false});
+  hits_.push_back({r, [this, id] { focused_input_ = id; focused_select_all_ = false; mark_dirty(); }, true, id, false});
 }
 
 void AppUI::draw_chip(const D2D1_RECT_F& r, const std::string& label, bool selected, bool disabled, std::function<void()> fn) {
   const Theme& t = theme();
   bool hover = !disabled && pt_in_rect(mouse_x_, mouse_y_, r);
-  D2D1_COLOR_F bg = selected ? t.control_selected : hover ? t.control_hover : t.paper;
-  D2D1_COLOR_F fg = selected ? t.control_selected_ink : t.ink;
-  D2D1_COLOR_F edge = selected ? t.action : t.control_edge;
+  bool pressed = hover && mouse_down_;
+  float ht = spring(anim_key("chph", static_cast<int64_t>(std::lround(r.left)), static_cast<int64_t>(std::lround(r.top)), label), hover ? 1.0f : 0.0f, 340.0f, 22.0f);
+  float pt_v = tween(anim_key("chpp", static_cast<int64_t>(std::lround(r.left)), static_cast<int64_t>(std::lround(r.top)), label), pressed ? 1.0f : 0.0f, 32.0f);
+  float st = tween(anim_key("chps", static_cast<int64_t>(std::lround(r.left)), static_cast<int64_t>(std::lround(r.top)), label), selected ? 1.0f : 0.0f, 22.0f);
+  float rad = (r.bottom - r.top) * 0.5f;
+  float dy_off = -2.0f * ht + 4.0f * pt_v;
+  D2D1_RECT_F dr{r.left, r.top + dy_off, r.right, r.bottom + dy_off};
+  float hc = std::clamp(ht, 0.0f, 1.0f);
+  D2D1_COLOR_F unsel_bg = mix(t.control_hover, t.paper, hc);
+  D2D1_COLOR_F bg = mix(t.control_selected, unsel_bg, st);
+  D2D1_COLOR_F fg = mix(t.control_selected_ink, t.ink, st);
+  D2D1_COLOR_F edge = mix(t.action, t.control_edge, st);
   if (disabled) { bg.a *= 0.45f; fg.a *= 0.45f; edge.a *= 0.45f; }
-  renderer_.fill_round(r, 10.0f, bg);
-  renderer_.stroke_round(r, 10.0f, edge, selected ? 1.6f : 1.0f);
-  renderer_.draw_text(label, r, fg, 12.5f, selected ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
+  float sy = 2.5f * (1.0f - pt_v);
+  if (!disabled && sy > 0.2f) {
+    renderer_.fill_round(D2D1::RectF(dr.left, dr.top + sy, dr.right, dr.bottom + sy), rad, t.surface_shade);
+  }
+  renderer_.fill_round(dr, rad, bg);
+  renderer_.stroke_round(dr, rad, edge, 2.0f);
+  renderer_.draw_text(label, dr, fg, 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, TextAlign::Center);
+  if (!disabled && fn) add_hit(r, std::move(fn));
+}
+
+void AppUI::draw_dsc_chip(const D2D1_RECT_F& r, const std::string& label, bool selected, bool disabled, std::function<void()> fn) {
+  // Exact .dsc-chip from capture-picker.css: 10px radius, 1px border, flat (no bottom shadow), scale(.97) on press
+  const Theme& t = theme();
+  bool hover = !disabled && pt_in_rect(mouse_x_, mouse_y_, r);
+  bool pressed = hover && mouse_down_;
+  float ht = tween(anim_key("dchph", static_cast<int64_t>(std::lround(r.left)), static_cast<int64_t>(std::lround(r.top)), label), hover ? 1.0f : 0.0f, 18.0f);
+  float pt_v = tween(anim_key("dchpp", static_cast<int64_t>(std::lround(r.left)), static_cast<int64_t>(std::lround(r.top)), label), pressed ? 1.0f : 0.0f, 30.0f);
+  float st = tween(anim_key("dchps", static_cast<int64_t>(std::lround(r.left)), static_cast<int64_t>(std::lround(r.top)), label), selected ? 1.0f : 0.0f, 22.0f);
+  float sc = 1.0f - 0.03f * pt_v;
+  float cw = (r.right - r.left) * sc, ch = (r.bottom - r.top) * sc;
+  float cx = (r.left + r.right) * 0.5f, cy = (r.top + r.bottom) * 0.5f;
+  D2D1_RECT_F dr{cx - cw * 0.5f, cy - ch * 0.5f, cx + cw * 0.5f, cy + ch * 0.5f};
+  D2D1_COLOR_F bg = mix(t.control_selected, mix(t.control_hover, t.paper, ht), st);
+  D2D1_COLOR_F fg = mix(t.control_selected_ink, t.ink, st);
+  D2D1_COLOR_F edge = mix(t.action, t.control_edge, st);
+  if (disabled) { bg.a *= 0.45f; fg.a *= 0.45f; edge.a *= 0.45f; }
+  renderer_.fill_round(dr, 10.0f, bg);
+  renderer_.stroke_round(dr, 10.0f, edge, 1.0f);
+  renderer_.draw_text(label, dr, fg, 12.0f, selected ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
+  if (!disabled && fn) add_hit(r, std::move(fn));
+}
+
+void AppUI::draw_checkbox(const D2D1_RECT_F& r, const std::string& label, bool checked, bool disabled, std::function<void()> fn) {
+  // Exact .dsc-check from capture-picker.css: 16x16 accent checkbox + 8px gap + 13px label
+  const Theme& t = theme();
+  float cy = (r.top + r.bottom) * 0.5f;
+  D2D1_RECT_F box{r.left, cy - 8.0f, r.left + 16.0f, cy + 8.0f};
+  float ct = tween(anim_key("chkb", static_cast<int64_t>(std::lround(r.left)), static_cast<int64_t>(std::lround(r.top)), label), checked ? 1.0f : 0.0f, 24.0f);
+  D2D1_COLOR_F bg = mix(t.action, t.paper, ct);
+  D2D1_COLOR_F edge = mix(t.action, t.control_edge, ct);
+  D2D1_COLOR_F fg = t.ink;
+  if (disabled) { bg.a *= 0.55f; edge.a *= 0.55f; fg.a *= 0.55f; }
+  renderer_.fill_round(box, 4.0f, bg);
+  renderer_.stroke_round(box, 4.0f, edge, 1.4f);
+  if (ct > 0.1f) {
+    D2D1_COLOR_F chk{t.action_ink.r, t.action_ink.g, t.action_ink.b, t.action_ink.a * ct};
+    renderer_.draw_icon(Icon::Check, (box.left + box.right) * 0.5f, cy, 12.0f, chk, 2.2f);
+  }
+  renderer_.draw_text(label, D2D1::RectF(box.right + 8.0f, r.top, r.right, r.bottom), fg, 13.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left);
   if (!disabled && fn) add_hit(r, std::move(fn));
 }
 
 void AppUI::draw_switch(const D2D1_RECT_F& r, const std::string& label, Icon icon, bool checked, std::function<void()> fn) {
   const Theme& t = theme();
+  bool hover = pt_in_rect(mouse_x_, mouse_y_, r);
+  bool pressed = hover && mouse_down_;
+  float ct = spring(anim_key("swtc", static_cast<int64_t>(std::lround(r.left)), static_cast<int64_t>(std::lround(r.top)), label), checked ? 1.0f : 0.0f, 340.0f, 22.0f);
+  float stretch = tween(anim_key("swtp", static_cast<int64_t>(std::lround(r.left)), static_cast<int64_t>(std::lround(r.top)), label), pressed ? 1.0f : 0.0f, 28.0f);
+  float ctc = std::clamp(ct, 0.0f, 1.0f);
   float cy = (r.top + r.bottom) * 0.5f;
   float x = r.left;
   if (icon != Icon::None) {
     renderer_.draw_icon(icon, x + 9.0f, cy, 16.0f, t.muted);
     x += 26.0f;
   }
-  renderer_.draw_text(label, D2D1::RectF(x, r.top, r.right - 52.0f, r.bottom), t.ink, 13.0f, DWRITE_FONT_WEIGHT_MEDIUM, TextAlign::Left);
-  D2D1_RECT_F track{r.right - 42.0f, cy - 11.0f, r.right, cy + 11.0f};
-  renderer_.fill_round(track, 11.0f, checked ? t.action : t.wall2);
-  if (!checked) renderer_.stroke_round(track, 11.0f, t.line, 1.0f);
-  float kx = checked ? track.right - 11.0f : track.left + 11.0f;
-  renderer_.draw_circle(kx, cy, 8.0f, checked ? t.action_ink : t.paper);
+  renderer_.draw_text(label, D2D1::RectF(x, r.top, r.right - 64.0f, r.bottom), t.ink, 13.0f, DWRITE_FONT_WEIGHT_MEDIUM, TextAlign::Left);
+  // Exact .lr-switch: 58x34, spring-sliding 24px knob + --action-deep checked fill + active stretch
+  D2D1_RECT_F track{r.right - 56.0f, cy - 16.0f, r.right, cy + 16.0f};
+  D2D1_COLOR_F tbg = mix(t.action_deep, t.paper, ctc);
+  D2D1_COLOR_F tedge = mix(t.action_deep, t.control_edge, ctc);
+  D2D1_COLOR_F kcol = mix(t.action_ink, t.ink, ctc);
+  renderer_.fill_round(track, 16.0f, tbg);
+  renderer_.stroke_round(track, 16.0f, tedge, 2.0f);
+  float kx = (track.left + 15.0f) + (track.right - track.left - 30.0f) * ct;
+  float krx = 11.0f * (1.0f + 0.18f * stretch);
+  renderer_.fill_round(D2D1::RectF(kx - krx, cy - 11.0f, kx + krx, cy + 11.0f), 11.0f, kcol);
   if (fn) add_hit(r, std::move(fn));
+}
+
+void AppUI::draw_switch_item(const D2D1_RECT_F& r, const std::string& label, bool checked, std::function<void()> fn) {
+  // Exact Web SwitchItem (.lr-switch-item): 58x34 pill switch on LEFT + 9px gap + label
+  const Theme& t = theme();
+  bool hover = pt_in_rect(mouse_x_, mouse_y_, r);
+  bool pressed = hover && mouse_down_;
+  float ct = spring(anim_key("swic", static_cast<int64_t>(std::lround(r.left)), static_cast<int64_t>(std::lround(r.top)), label), checked ? 1.0f : 0.0f, 340.0f, 22.0f);
+  float stretch = tween(anim_key("swip", static_cast<int64_t>(std::lround(r.left)), static_cast<int64_t>(std::lround(r.top)), label), pressed ? 1.0f : 0.0f, 28.0f);
+  float ctc = std::clamp(ct, 0.0f, 1.0f);
+  float cy = (r.top + r.bottom) * 0.5f;
+  D2D1_RECT_F track{r.left, cy - 17.0f, r.left + 58.0f, cy + 17.0f};
+  D2D1_COLOR_F tbg = mix(t.action_deep, t.paper, ctc);
+  D2D1_COLOR_F tedge = mix(t.action_deep, t.control_edge, ctc);
+  D2D1_COLOR_F kcol = mix(t.action_ink, t.ink, ctc);
+  renderer_.fill_round(track, 17.0f, tbg);
+  renderer_.stroke_round(track, 17.0f, tedge, 2.0f);
+  float kx = (track.left + 15.0f) + (track.right - track.left - 30.0f) * ct;
+  float krx = 11.5f * (1.0f + 0.18f * stretch);
+  renderer_.fill_round(D2D1::RectF(kx - krx, cy - 11.5f, kx + krx, cy + 11.5f), 11.5f, kcol);
+  renderer_.draw_text(label, D2D1::RectF(track.right + 10.0f, r.top, r.right, r.bottom), t.ink, 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, TextAlign::Left);
+  if (fn) add_hit(r, std::move(fn));
+}
+
+void AppUI::draw_segmented_tabs(const D2D1_RECT_F& r, const std::string& lbl0, Icon ic0, const std::string& lbl1, Icon ic1, int active_idx, std::function<void(int)> on_select) {
+  // Exact .lr-toggle from segmented-control.css: outer pill + spring-sliding selected pill with 2px action ring
+  const Theme& t = theme();
+  float h = r.bottom - r.top;
+  float half = (r.right - r.left - 8.0f) * 0.5f;
+  renderer_.fill_round(D2D1::RectF(r.left, r.top + 3.0f, r.right, r.bottom + 3.0f), h * 0.5f, t.surface_shade);
+  renderer_.fill_round(r, h * 0.5f, t.paper);
+  renderer_.stroke_round(r, h * 0.5f, t.control_edge, 2.0f);
+
+  float st = spring(anim_key("segt", static_cast<int64_t>(std::lround(r.left)), static_cast<int64_t>(std::lround(r.top))), static_cast<float>(active_idx), 340.0f, 22.0f);
+  float px = r.left + 4.0f + st * half;
+  D2D1_RECT_F pill{px, r.top + 4.0f, px + half, r.bottom - 4.0f};
+  renderer_.fill_round(pill, (h - 8.0f) * 0.5f, t.control_selected);
+  renderer_.stroke_round(pill, (h - 8.0f) * 0.5f, t.action, 2.0f);
+
+  const std::string* lbls[2] = {&lbl0, &lbl1};
+  Icon ics[2] = {ic0, ic1};
+  for (int i = 0; i < 2; ++i) {
+    D2D1_RECT_F sr{r.left + 4.0f + i * half, r.top + 4.0f, r.left + 4.0f + (i + 1) * half, r.bottom - 4.0f};
+    bool sel = (active_idx == i);
+    bool hov = !sel && pt_in_rect(mouse_x_, mouse_y_, sr);
+    if (hov) renderer_.fill_round(sr, (h - 8.0f) * 0.5f, t.control_hover);
+    D2D1_COLOR_F fg = sel ? t.control_selected_ink : (hov ? t.ink : mix(t.ink, t.paper, 0.68f));
+    float tw = renderer_.measure_text_width(*lbls[i], 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    float total = 18.0f + 7.0f + tw;
+    float sx = (sr.left + sr.right - total) * 0.5f;
+    renderer_.draw_icon(ics[i], sx + 9.0f, (sr.top + sr.bottom) * 0.5f, 17.0f, fg, 1.9f);
+    renderer_.draw_text(*lbls[i], D2D1::RectF(sx + 25.0f, sr.top, sr.right, sr.bottom), fg, 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, TextAlign::Left);
+    add_hit(sr, [on_select, i] { if (on_select) on_select(i); });
+  }
 }
 
 void AppUI::draw_slider(const D2D1_RECT_F& r, int value, int min_v, int max_v, std::function<void(int)> on_change, bool light_on_dark) {
   const Theme& t = theme();
   float cy = (r.top + r.bottom) * 0.5f;
   float frac = max_v > min_v ? std::clamp(static_cast<float>(value - min_v) / static_cast<float>(max_v - min_v), 0.0f, 1.0f) : 0.0f;
-  D2D1_RECT_F bar{r.left, cy - 2.5f, r.right, cy + 2.5f};
-  renderer_.fill_round(bar, 2.5f, light_on_dark ? hex(0xFFFFFF, 0.30f) : t.wall2);
+  D2D1_RECT_F bar{r.left, cy - 3.0f, r.right, cy + 3.0f};
+  renderer_.fill_round(bar, 3.0f, light_on_dark ? hex(0xFFFFFF, 0.30f) : t.wall2);
   float kx = bar.left + (bar.right - bar.left) * frac;
-  renderer_.fill_round(D2D1::RectF(bar.left, bar.top, kx, bar.bottom), 2.5f, light_on_dark ? hex(0xFFFFFF) : t.action);
-  renderer_.draw_circle(kx, cy, 6.5f, light_on_dark ? hex(0xFFFFFF) : t.primary);
+  renderer_.fill_round(D2D1::RectF(bar.left, bar.top, kx, bar.bottom), 3.0f, light_on_dark ? hex(0xFFFFFF) : t.action);
+  if (light_on_dark) {
+    renderer_.draw_circle(kx, cy, 7.0f, hex(0xFFFFFF));
+  } else {
+    // Exact .lr-sharing-panel input[type="range"]::-webkit-slider-thumb: 20px thumb, 3px paper border, 1px action ring
+    bool hov = pt_in_rect(mouse_x_, mouse_y_, r) || (dragging_slider_active_ && std::fabs(dragging_slider_.rect.left - r.left) < 1.0f);
+    float sc = hov ? 1.10f : 1.0f;
+    renderer_.draw_circle(kx, cy, 10.5f * sc, t.action);
+    renderer_.draw_circle(kx, cy, 9.5f * sc, t.paper);
+    renderer_.draw_circle(kx, cy, 6.8f * sc, t.action);
+  }
   sliders_.push_back({r, min_v, max_v, std::move(on_change)});
 }
 
-void AppUI::draw_progress(const D2D1_RECT_F& r, const UsageInfo& u) {
+void AppUI::draw_progress_raw(const D2D1_RECT_F& r, bool available, double remaining, double total, bool low_warn) {
   const Theme& t = theme();
   float h = r.bottom - r.top;
-  bool avail = (u.status == "ok" && u.has_remaining && u.has_total && u.total > 0.0);
-  renderer_.fill_round(r, h * 0.5f, t.line);
-  if (!avail) return;
-  float frac = std::clamp(static_cast<float>(u.remaining / u.total), 0.0f, 1.0f);
-  D2D1_COLOR_F c = (u.is_low_balance() || frac <= 0.2f) ? t.danger : (frac <= 0.5f ? t.warn : t.live);
+  renderer_.fill_round(r, h * 0.5f, available ? t.line : D2D1::ColorF(t.line.r, t.line.g, t.line.b, t.line.a * 0.45f));
+  if (!available || total <= 0.0) return;
+  float frac = std::clamp(static_cast<float>(remaining / total), 0.0f, 1.0f);
+  D2D1_COLOR_F c = (low_warn || frac <= 0.2f) ? t.danger : (frac <= 0.5f ? t.warn : t.live);
   float fw = std::max(h, (r.right - r.left) * frac);
   renderer_.fill_round(D2D1::RectF(r.left, r.top, r.left + fw, r.bottom), h * 0.5f, c);
 }
 
+void AppUI::draw_progress(const D2D1_RECT_F& r, const UsageInfo& u) {
+  bool avail = (u.status == "ok" && u.has_remaining && u.has_total && u.total > 0.0);
+  draw_progress_raw(r, avail, u.remaining, u.total, u.is_low_balance());
+}
+
 void AppUI::draw_name_tag(float x, float y, const std::string& name, const std::string& identity, float& out_w) {
+  // Exact match to .lr-name-tag: height 40px, border 2.5px solid var(--ink), pill radius, participantColor(identity) dot
   const Theme& t = theme();
-  float tw = std::min(120.0f, renderer_.measure_text_width(name, 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD));
-  out_w = 34.0f + tw + 12.0f;
-  D2D1_RECT_F pill{x, y, x + out_w, y + 34.0f};
-  renderer_.fill_round(pill, 17.0f, t.paper);
-  renderer_.stroke_round(pill, 17.0f, t.line, 1.0f);
-  renderer_.draw_circle(x + 17.0f, y + 17.0f, 11.0f, avatar_color(identity));
-  std::string initial = name.empty() ? "?" : name.substr(0, (static_cast<unsigned char>(name[0]) >= 0xE0) ? 3 : (static_cast<unsigned char>(name[0]) >= 0xC0 ? 2 : 1));
-  renderer_.draw_text(initial, D2D1::RectF(x + 6, y + 6, x + 28, y + 28), hex(0xFFFFFF), 11.0f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Center);
-  renderer_.draw_text(name, D2D1::RectF(x + 33.0f, y, pill.right - 8.0f, pill.bottom), t.ink, 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, TextAlign::Left);
+  float tw = std::min(140.0f, renderer_.measure_text_width(name, 13.0f, DWRITE_FONT_WEIGHT_BOLD));
+  out_w = 28.0f + tw + 13.0f;
+  D2D1_RECT_F pill{x, y, x + out_w, y + 40.0f};
+  renderer_.fill_round(pill, 20.0f, t.paper);
+  renderer_.stroke_round(pill, 20.0f, t.ink, 2.5f);
+  D2D1_COLOR_F dot = participant_color(identity);
+  renderer_.draw_circle(x + 15.5f, y + 20.0f, 4.5f, dot);
+  renderer_.draw_text(name, D2D1::RectF(x + 25.0f, y, pill.right - 10.0f, pill.bottom), t.ink, 13.0f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Left);
 }
 
 void AppUI::draw_header() {
   const Theme& t = theme();
   float W = renderer_.width();
-  // Left brand button
-  D2D1_RECT_F brand_r{18, 12, view_ == View::Room ? 78.0f : 56.0f, 52};
+  // Left brand button with hover bg, press bounce & BrandMark wink animation
+  D2D1_RECT_F brand_r{18, 12, view_ == View::Room ? 82.0f : 60.0f, 56};
+  bool brand_hover = modal_ == Modal::None && pt_in_rect(mouse_x_, mouse_y_, brand_r);
+  if (brand_hover && !brand_hover_prev_ && brand_anim_sec_ >= 1.55f) {
+    brand_anim_sec_ = 0.0f;  // Replay cute wink + sparkles on hover!
+  }
+  brand_hover_prev_ = brand_hover;
+  float bh = tween(anim_key("brdh", 0, 0), brand_hover ? 1.0f : 0.0f, 18.0f);
+  float bp = tween(anim_key("brdp", 0, 0), (brand_hover && mouse_down_) ? 1.0f : 0.0f, 28.0f);
+  if (bh > 0.01f) {
+    renderer_.fill_round(brand_r, 12.0f, D2D1::ColorF(t.wall2.r, t.wall2.g, t.wall2.b, bh));
+  }
+  float bscale = 1.0f - 0.08f * bp;
   if (view_ == View::Room) {
-    renderer_.draw_icon(Icon::ChevronLeft, 28, 32, 16, t.muted);
-    renderer_.draw_brand_mark(54, 32, 30, t.ink);
+    renderer_.draw_icon(Icon::ChevronLeft, 29, 34, 15, t.muted);
+    renderer_.draw_brand_mark(56, 34, 34 * bscale, t.ink, brand_anim_sec_, t.dark);
     add_hit(brand_r, [this] { leave_room(); });
+    add_tooltip(brand_r, "返回房间大厅", true);
   } else {
-    renderer_.draw_brand_mark(36, 32, 32, t.ink);
+    renderer_.draw_brand_mark(39, 34, 34 * bscale, t.ink, brand_anim_sec_, t.dark);
   }
 
   float rx = W - 18.0f;
-  // Help button
-  D2D1_RECT_F help_r{rx - 36, 14, rx, 50};
+  // Help button (.lr-btn.is-compact.is-quiet: 44x44)
+  D2D1_RECT_F help_r{rx - 44, 12, rx, 56};
   draw_icon_btn(help_r, Icon::Help, modal_ == Modal::Help, false, [this] { modal_ = Modal::Help; show_troubleshoot_ = false; mark_dirty(); });
-  rx -= 44.0f;
+  add_tooltip(help_r, "帮助、诊断与版本信息", true);
+  rx -= 52.0f;
 
-  // Theme toggle
-  D2D1_RECT_F theme_r{rx - 68, 14, rx, 50};
+  // Theme toggle (.lr-btn.is-compact: height 44px)
+  D2D1_RECT_F theme_r{rx - 76, 12, rx, 56};
   draw_button(theme_r, config_.dark_theme ? "浅色" : "深色", config_.dark_theme ? Icon::Sun : Icon::Moon, false, false, false, false, [this] {
     config_.dark_theme = !config_.dark_theme;
     config_.theme_overridden = true;
@@ -1203,46 +1942,74 @@ void AppUI::draw_header() {
     set_dwm_dark(hwnd_, config_.dark_theme);
     mark_dirty();
   }, true);
-  rx -= 76.0f;
+  add_tooltip(theme_r, config_.dark_theme ? "切换为浅色模式" : "切换为深色模式", true);
+  rx -= 86.0f;
 
   // Service status button (outside room)
   if (view_ != View::Room && view_ != View::Welcome && view_ != View::Setup && view_ != View::Auth) {
-    D2D1_RECT_F st_r{rx - 94, 14, rx, 50};
+    D2D1_RECT_F st_r{rx - 98, 12, rx, 56};
     draw_button(st_r, "服务状态", Icon::Gauge, false, false, false, false, [this] {
-      view_ = (view_ == View::Status) ? View::Lobby : View::Status;
-      if (view_ == View::Status) refresh_service_status();
+      if (view_ == View::Status) {
+        view_ = status_return_view_;
+      } else {
+        status_return_view_ = view_;
+        status_scroll_ = 0.0f;
+        target_status_scroll_ = 0.0f;
+        view_ = View::Status;
+        refresh_service_status();
+      }
       mark_dirty();
     }, true);
-    rx -= 102.0f;
+    add_tooltip(st_r, "查看各 RTC 服务商余量", true);
+    rx -= 108.0f;
   }
 
-  // Name tag
+  // Name tag (.lr-name-tag: height 40px, identity matches Web String(uid || name))
   if (view_ != View::Welcome && view_ != View::Setup && view_ != View::Auth && !config_.username.empty()) {
+    std::string ident = (view_ == View::Room && my_uid_ != 0) ? std::to_string(my_uid_) : config_.username;
     float tw = 0;
-    float est = 34.0f + std::min(120.0f, renderer_.measure_text_width(config_.username, 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD)) + 12.0f;
-    draw_name_tag(rx - est, 15, config_.username, std::to_string(my_uid_) + config_.username, tw);
-    add_hit(D2D1::RectF(rx - est, 15, rx, 49), [this] {
+    float est = 28.0f + std::min(140.0f, renderer_.measure_text_width(config_.username, 13.0f, DWRITE_FONT_WEIGHT_BOLD)) + 13.0f;
+    D2D1_RECT_F name_r{rx - est, 14, rx, 54};
+    draw_name_tag(name_r.left, name_r.top, config_.username, ident, tw);
+    add_hit(name_r, [this] {
       if (view_ == View::Room) return;
       name_input_ = config_.username;
       view_ = View::Welcome;
       focused_input_ = "username";
       mark_dirty();
     });
+    if (view_ != View::Room) add_tooltip(name_r, "更改用户名", true);
     rx -= est + 10.0f;
   }
 
-  // Provider live LED pill inside Room
+  // Provider live LED pill inside Room with smooth chase / beat keyframes (.sw-header-provider)
   if (view_ == View::Room) {
     std::string label = provider_label(current_room_.provider);
-    float pw = 42.0f + renderer_.measure_text_width(label, 12.0f, DWRITE_FONT_WEIGHT_BOLD);
-    D2D1_RECT_F pill{rx - pw, 16, rx, 48};
+    float pw = 46.0f + renderer_.measure_text_width(label, 11.5f, DWRITE_FONT_WEIGHT_BOLD);
+    D2D1_RECT_F pill{rx - pw, 18, rx, 50};
     renderer_.fill_round(pill, 16.0f, t.wall2);
-    D2D1_COLOR_F dot = rtc_connected_ ? t.live : rtc_connecting_ ? t.warn : t.warn;
     for (int i = 0; i < 3; ++i) {
-      float alpha = (rtc_connecting_ && (static_cast<int>(anim_time_ * 4.0f) % 3 == i)) ? 1.0f : (rtc_connected_ ? 1.0f : 0.45f);
-      renderer_.draw_circle(pill.left + 13.0f + i * 7.0f, 32.0f, 2.5f, D2D1::ColorF(dot.r, dot.g, dot.b, alpha));
+      float dx = pill.left + 15.0f + i * 7.0f;
+      float dy = 34.0f;
+      float rad = 2.8f;
+      D2D1_COLOR_F col = t.live;
+      if (rtc_connecting_) {
+        col = (i < 2) ? t.warn : mix(t.ink, t.wall2, 0.58f);
+        if (i < 2) {
+          float ph = std::fmod(anim_time_ + (i == 1 ? 0.15f : 0.0f), 1.0f);
+          dy -= 2.4f * std::sin(ph * 3.14159265f);
+        }
+      } else if (!rtc_connected_) {
+        col = (i < 2) ? t.warn : mix(t.ink, t.wall2, 0.58f);
+        if (i < 2) {
+          float beat = 1.0f - 0.22f * std::sin(std::fmod(anim_time_, 1.1f) / 1.1f * 3.14159265f);
+          rad *= beat;
+        }
+      }
+      renderer_.draw_circle(dx, dy, rad, col);
     }
-    renderer_.draw_text(label, D2D1::RectF(pill.left + 34.0f, pill.top, pill.right - 10.0f, pill.bottom), t.muted, 11.5f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Left);
+    renderer_.draw_text(label, D2D1::RectF(pill.left + 36.0f, pill.top, pill.right - 10.0f, pill.bottom), t.muted, 11.5f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Left);
+    add_tooltip(pill, rtc_state_, true);
   }
 }
 
@@ -1251,13 +2018,28 @@ void AppUI::draw_setup() {
   float W = renderer_.width(), H = renderer_.height();
   float cw = std::min(500.0f, W - 40.0f);
   float cx = W * 0.5f;
-  float top = std::max(36.0f, H * 0.5f - 290.0f);
+  float top = std::max(36.0f, H * 0.5f - 255.0f);
 
-  renderer_.draw_brand_mark(cx, top + 32, 62, t.ink);
-  renderer_.draw_text("Piik-RTC.  屏幕共享", D2D1::RectF(cx - 240, top + 72, cx + 240, top + 118), t.ink, 32.0f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Center);
-  renderer_.draw_text("✦  不同的屏幕，同一个小客厅。", D2D1::RectF(cx - 220, top + 120, cx + 220, top + 146), t.ink, 14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, TextAlign::Center);
+  // Exact .lr-client-launch-brand inline horizontal lockup: BrandMark(62) + "Piik-RTC" + "." + "屏幕共享"
+  float title_w = renderer_.measure_text_width("Piik-RTC", 36.0f, DWRITE_FONT_WEIGHT_BOLD);
+  float dot_w = renderer_.measure_text_width(".", 36.0f, DWRITE_FONT_WEIGHT_BOLD);
+  float sub_w = renderer_.measure_text_width("屏幕共享", 15.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+  float brand_sz = 62.0f;
+  float lockup_w = brand_sz + 14.0f + title_w + dot_w + 6.0f + sub_w;
+  float bx = cx - lockup_w * 0.5f;
+  renderer_.draw_brand_mark(bx + brand_sz * 0.5f, top + 28.0f, brand_sz, t.ink, brand_anim_sec_, t.dark);
+  float tx = bx + brand_sz + 14.0f;
+  renderer_.draw_text("Piik-RTC", D2D1::RectF(tx, top + 4.0f, tx + title_w + 8.0f, top + 52.0f), t.ink, 36.0f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Left);
+  renderer_.draw_text(".", D2D1::RectF(tx + title_w, top + 4.0f, tx + title_w + dot_w + 8.0f, top + 52.0f), t.dot_accent, 36.0f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Left);
+  renderer_.draw_text("屏幕共享", D2D1::RectF(tx + title_w + dot_w + 6.0f, top + 19.0f, bx + lockup_w + 14.0f, top + 52.0f), t.muted, 15.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, TextAlign::Left);
 
-  D2D1_RECT_F card{cx - cw * 0.5f, top + 166, cx + cw * 0.5f, top + 498};
+  float sp_w = renderer_.measure_text_width("✦", 14.0f);
+  float wt_w = renderer_.measure_text_width("不同的屏幕，同一个小客厅。", 14.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+  float wx = cx - (sp_w + 6.0f + wt_w) * 0.5f;
+  renderer_.draw_text("✦", D2D1::RectF(wx, top + 68.0f, wx + sp_w + 6.0f, top + 94.0f), hex(0xD7982B), 14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, TextAlign::Left);
+  renderer_.draw_text("不同的屏幕，同一个小客厅。", D2D1::RectF(wx + sp_w + 6.0f, top + 68.0f, wx + sp_w + 6.0f + wt_w + 10.0f, top + 94.0f), t.ink, 14.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, TextAlign::Left);
+
+  D2D1_RECT_F card{cx - cw * 0.5f, top + 112.0f, cx + cw * 0.5f, top + 444.0f};
   renderer_.draw_panel(card, 26.0f, t);
 
   float px = card.left + 26.0f, pr = card.right - 26.0f;
@@ -1290,8 +2072,14 @@ void AppUI::draw_auth() {
   float cx = W * 0.5f;
   float top = std::max(30.0f, H * 0.5f - 290.0f);
 
-  renderer_.draw_brand_mark(cx, top + 28, 56, t.ink);
-  renderer_.draw_text("Piik-RTC.", D2D1::RectF(cx - 200, top + 64, cx + 200, top + 106), t.ink, 30.0f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Center);
+  renderer_.draw_brand_mark(cx, top + 28, 56, t.ink, brand_anim_sec_, t.dark);
+  {
+    float title_w = renderer_.measure_text_width("Piik-RTC", 32.0f, DWRITE_FONT_WEIGHT_BOLD);
+    float dot_w = renderer_.measure_text_width(".", 32.0f, DWRITE_FONT_WEIGHT_BOLD);
+    float tx = cx - (title_w + dot_w) * 0.5f;
+    renderer_.draw_text("Piik-RTC", D2D1::RectF(tx, top + 64, tx + title_w + 8.0f, top + 106), t.ink, 32.0f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Left);
+    renderer_.draw_text(".", D2D1::RectF(tx + title_w, top + 64, tx + title_w + dot_w + 8.0f, top + 106), t.dot_accent, 32.0f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Left);
+  }
 
   D2D1_RECT_F card{cx - cw * 0.5f, top + 122, cx + cw * 0.5f, top + 528};
   renderer_.draw_panel(card, 26.0f, t);
@@ -1333,31 +2121,49 @@ void AppUI::draw_welcome() {
   draw_header();
   float W = renderer_.width(), H = renderer_.height();
   float cx = W * 0.5f;
-  float top = std::max(72.0f, H * 0.5f - 230.0f);
+  bool has_err = !inline_error_.empty();
+  float top = std::max(76.0f, H * 0.5f - 200.0f);
 
-  renderer_.draw_brand_mark(cx, top + 30, 62, t.ink);
-  renderer_.draw_text("Piik-RTC.  屏幕共享", D2D1::RectF(cx - 240, top + 70, cx + 240, top + 114), t.ink, 32.0f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Center);
-  renderer_.draw_text("不同的屏幕，同一个小客厅。", D2D1::RectF(cx - 220, top + 116, cx + 220, top + 142), t.muted, 14.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
+  // Exact .lr-client-launch-brand inline horizontal lockup (src/app.tsx line 105)
+  float title_w = renderer_.measure_text_width("Piik-RTC", 36.0f, DWRITE_FONT_WEIGHT_BOLD);
+  float dot_w = renderer_.measure_text_width(".", 36.0f, DWRITE_FONT_WEIGHT_BOLD);
+  float sub_w = renderer_.measure_text_width("屏幕共享", 15.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+  float brand_sz = 64.0f;
+  float lockup_w = brand_sz + 14.0f + title_w + dot_w + 6.0f + sub_w;
+  float bx = cx - lockup_w * 0.5f;
+  renderer_.draw_brand_mark(bx + brand_sz * 0.5f, top + 28.0f, brand_sz, t.ink, brand_anim_sec_, t.dark);
+  float tx = bx + brand_sz + 14.0f;
+  renderer_.draw_text("Piik-RTC", D2D1::RectF(tx, top + 4.0f, tx + title_w + 8.0f, top + 52.0f), t.ink, 36.0f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Left);
+  renderer_.draw_text(".", D2D1::RectF(tx + title_w, top + 4.0f, tx + title_w + dot_w + 8.0f, top + 52.0f), t.dot_accent, 36.0f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Left);
+  renderer_.draw_text("屏幕共享", D2D1::RectF(tx + title_w + dot_w + 6.0f, top + 19.0f, bx + lockup_w + 14.0f, top + 52.0f), t.muted, 15.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, TextAlign::Left);
 
-  D2D1_RECT_F card{cx - 230, top + 162, cx + 230, top + 404};
+  float sp_w = renderer_.measure_text_width("✦", 14.0f);
+  float wt_w = renderer_.measure_text_width("不同的屏幕，同一个小客厅。", 14.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+  float wx = cx - (sp_w + 6.0f + wt_w) * 0.5f;
+  renderer_.draw_text("✦", D2D1::RectF(wx, top + 68.0f, wx + sp_w + 6.0f, top + 94.0f), hex(0xD7982B), 14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, TextAlign::Left);
+  renderer_.draw_text("不同的屏幕，同一个小客厅。", D2D1::RectF(wx + sp_w + 6.0f, top + 68.0f, wx + sp_w + 6.0f + wt_w + 10.0f, top + 94.0f), t.ink, 14.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, TextAlign::Left);
+
+  float err_extra = has_err ? 22.0f : 0.0f;
+  D2D1_RECT_F card{cx - 230.0f, top + 112.0f, cx + 230.0f, top + 362.0f + err_extra};
   renderer_.draw_panel(card, 24.0f, t);
-  renderer_.draw_icon(Icon::Couch, cx, card.top + 42, 30, t.ink);
-  renderer_.draw_text("先认识一下，再一起分享。", D2D1::RectF(card.left + 20, card.top + 66, card.right - 20, card.top + 96), t.ink, 20.0f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Center);
-  draw_input("username", D2D1::RectF(card.left + 28, card.top + 110, card.right - 28, card.top + 158), name_input_, "大家该怎么称呼你？", Icon::Users, false, false, 24);
-  if (!inline_error_.empty()) {
-    renderer_.draw_text(inline_error_, D2D1::RectF(card.left + 28, card.top + 162, card.right - 28, card.top + 180), t.danger, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
+  renderer_.draw_icon(Icon::Couch, cx, card.top + 42.0f, 30.0f, t.ink);
+  renderer_.draw_text("先认识一下，再一起分享。", D2D1::RectF(card.left + 20.0f, card.top + 66.0f, card.right - 20.0f, card.top + 96.0f), t.ink, 20.0f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Center);
+  draw_input("username", D2D1::RectF(card.left + 28.0f, card.top + 112.0f, card.right - 28.0f, card.top + 160.0f), name_input_, "大家该怎么称呼你？", Icon::Users, false, false, 24);
+  if (has_err) {
+    renderer_.draw_text(inline_error_, D2D1::RectF(card.left + 28.0f, card.top + 165.0f, card.right - 28.0f, card.top + 185.0f), t.danger, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
   }
-  draw_button(D2D1::RectF(card.left + 28, card.top + 178, card.right - 28, card.top + 224), "进入房间大厅", Icon::ArrowRight, true, false, false, busy_.load(), [this] {
+  bool submit_disabled = busy_.load() || util::trim(name_input_).empty();
+  draw_button(D2D1::RectF(card.left + 28.0f, card.top + 178.0f + err_extra, card.right - 28.0f, card.top + 224.0f + err_extra), "进入房间大厅", Icon::ArrowRight, true, false, false, submit_disabled, [this] {
     confirm_name();
   });
-  renderer_.draw_text("无需注册 · 同一房间内用户名不可重复 · 房间连续无人 15 分钟后自动关闭", D2D1::RectF(cx - 300, card.bottom + 18, cx + 300, card.bottom + 42), t.muted, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
+  renderer_.draw_text("无需注册 · 同一房间内用户名不可重复 · 房间连续无人 15 分钟后自动关闭", D2D1::RectF(cx - 300.0f, card.bottom + 20.0f, cx + 300.0f, card.bottom + 44.0f), t.muted, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
 }
 
 void AppUI::draw_lobby() {
   const Theme& t = theme();
   draw_header();
   float W = renderer_.width(), H = renderer_.height();
-  float cw = std::min(1000.0f, W - 48.0f);
+  float cw = std::min(1040.0f, W - 48.0f);
   float left = (W - cw) * 0.5f;
   float right = left + cw;
   float y = 84.0f;
@@ -1377,21 +2183,28 @@ void AppUI::draw_lobby() {
     mark_dirty();
   });
   y += 88.0f;
+  if (!any_provider_configured_) {
+    D2D1_RECT_F cfg_b{left, y, right, y + 36.0f};
+    renderer_.fill_round(cfg_b, 18.0f, mix(t.paper, t.danger, 0.90f));
+    renderer_.stroke_round(cfg_b, 18.0f, t.danger, 1.5f);
+    renderer_.draw_icon(Icon::Alert, cfg_b.left + 20.0f, (cfg_b.top + cfg_b.bottom) * 0.5f, 16.0f, t.danger);
+    renderer_.draw_text("尚未配置 RTC 服务，请填写服务端 .env 后重启。", D2D1::RectF(cfg_b.left + 36.0f, cfg_b.top, cfg_b.right - 16.0f, cfg_b.bottom), t.ink, 12.5f, DWRITE_FONT_WEIGHT_MEDIUM);
+    y += 46.0f;
+  }
 
-  draw_input("search", D2D1::RectF(left, y, left + 290, y + 42), search_query_, "搜索房间", Icon::Eye);
-  renderer_.draw_text(std::to_string(rooms_.size()) + " 个开放房间", D2D1::RectF(left + 306, y, left + 450, y + 42), t.muted, 12.5f);
-  draw_button(D2D1::RectF(right - 266, y + 1, right - 170, y + 41), "刷新", Icon::Refresh, false, false, false, false, [this] { refresh_rooms(); }, true);
-  draw_button(D2D1::RectF(right - 158, y + 1, right, y + 41), "使用邀请链接", Icon::Link, false, false, false, false, [this] {
+  D2D1_RECT_F row_panel{left, y, right, y + 76.0f};
+  renderer_.fill_round(row_panel, 24.0f, t.paper);
+  renderer_.stroke_round(row_panel, 24.0f, t.control_edge, 1.0f);
+  draw_input("search", D2D1::RectF(left + 18, y + 14, left + 338, y + 62), search_query_, "搜索房间", Icon::Eye);
+  renderer_.draw_text(std::to_string(rooms_.size()) + " 个开放房间", D2D1::RectF(left + 354, y, left + 500, y + 76), t.muted, 12.5f);
+  draw_button(D2D1::RectF(right - 294, y + 16, right - 196, y + 60), "刷新", Icon::Refresh, false, false, false, false, [this] { refresh_rooms(); }, true);
+  draw_button(D2D1::RectF(right - 184, y + 16, right - 18, y + 60), "使用邀请链接", Icon::Link, false, false, false, false, [this] {
     invite_input_.clear();
     modal_ = Modal::JoinInvite;
     focused_input_ = "invite";
     mark_dirty();
   }, true);
-  y += 62.0f;
-
-  D2D1_RECT_F list_rect{left, y, right, H - 56.0f};
-  renderer_.draw_panel(list_rect, 20.0f, t, false);
-  renderer_.set_clip(list_rect);
+  y += 96.0f;
 
   std::string q = util::to_lower(search_query_);
   std::vector<const Room*> filtered;
@@ -1400,244 +2213,648 @@ void AppUI::draw_lobby() {
     if (q.empty() || hay.find(q) != std::string::npos) filtered.push_back(&rm);
   }
 
+  float row_h = 98.0f;
+  float max_list_h = std::max(180.0f, H - y - 56.0f);
+  float natural_h = filtered.empty() ? 240.0f : (static_cast<float>(filtered.size()) * row_h + 12.0f);
+  float list_h = std::min(max_list_h, natural_h);
+  max_lobby_scroll_ = filtered.empty() ? 0.0f : std::max(0.0f, natural_h - list_h);
+  lobby_scroll_ = std::clamp(lobby_scroll_, 0.0f, max_lobby_scroll_);
+  D2D1_RECT_F list_rect{left, y, right, y + list_h};
+  // Matches .lr-viewer-overview-scroll.sw-room-list: white rounded 24px card with bold 2.5px ink border
+  renderer_.fill_round(list_rect, 24.0f, t.paper);
+  renderer_.set_clip(D2D1::RectF(list_rect.left + 2, list_rect.top + 2, list_rect.right - 2, list_rect.bottom - 2));
+
   if (filtered.empty()) {
     float cy = (list_rect.top + list_rect.bottom) * 0.5f;
     renderer_.draw_brand_mark(W * 0.5f, cy - 34, 58, t.muted);
-    renderer_.draw_text(q.empty() ? "客厅准备好了，等你开场。" : "没有找到这个房间。", D2D1::RectF(left, cy + 12, right, cy + 40), t.ink, 18.0f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Center);
-    renderer_.draw_text(q.empty() ? "创建一个房间，邀请朋友一起分享。" : "换个关键词试试。", D2D1::RectF(left, cy + 42, right, cy + 66), t.muted, 13.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
+    renderer_.draw_text(q.empty() ? "客厅准备好了，等你开场。" : "没有找到这个房间。", D2D1::RectF(left, cy + 14, right, cy + 42), t.ink, 19.0f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Center);
+    renderer_.draw_text(q.empty() ? "创建一个房间，邀请朋友一起分享。" : "换个关键词试试。", D2D1::RectF(left, cy + 46, right, cy + 70), t.muted, 13.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
   } else {
-    float ry = list_rect.top + 8.0f - lobby_scroll_;
+    float ry = list_rect.top + 6.0f - lobby_scroll_;
     for (size_t i = 0; i < filtered.size(); ++i) {
       const Room& rm = *filtered[i];
-      D2D1_RECT_F row{left + 8, ry, right - 8, ry + 84};
+      D2D1_RECT_F row{left + 6, ry, right - 6, ry + row_h};
       if (row.bottom >= list_rect.top && row.top <= list_rect.bottom) {
-        if (i > 0) renderer_.draw_line(left + 20, row.top, right - 20, row.top, t.wall2, 1.0f);
-        bool hover = pt_in_rect(mouse_x_, mouse_y_, row);
-        if (hover) renderer_.fill_round(row, 14.0f, t.control_hover);
-        renderer_.fill_round(D2D1::RectF(row.left + 14, row.top + 15, row.left + 68, row.top + 69), 15.0f, t.wall2);
-        renderer_.draw_icon(Icon::Tv, row.left + 41, row.top + 42, 26, t.ink);
-        renderer_.draw_text(rm.name, D2D1::RectF(row.left + 84, row.top + 16, row.right - 220, row.top + 44), t.ink, 16.0f, DWRITE_FONT_WEIGHT_BOLD);
+        if (i > 0) renderer_.draw_line(left + 16, row.top, right - 16, row.top, t.wall2, 1.5f);
+        D2D1_RECT_F hit_row{row.left, std::max(row.top, list_rect.top + 2.0f), row.right - (max_lobby_scroll_ > 0.5f ? 12.0f : 0.0f), std::min(row.bottom, list_rect.bottom - 2.0f)};
+        bool hover = modal_ == Modal::None && pt_in_rect(mouse_x_, mouse_y_, hit_row);
+        float rh = tween(anim_key("rmh", static_cast<int64_t>(i), 0, rm.id), hover ? 1.0f : 0.0f, 18.0f);
+        if (rh > 0.01f) {
+          renderer_.fill_round(D2D1::RectF(row.left + 4, row.top + 4, row.right - (max_lobby_scroll_ > 0.5f ? 14.0f : 4.0f), row.bottom - 4), 16.0f, D2D1::ColorF(t.control_hover.r, t.control_hover.g, t.control_hover.b, rh));
+        }
+        // 54x54 rounded 16px room icon tile (exact RoomGlyph from app.tsx)
+        renderer_.fill_round(D2D1::RectF(row.left + 16, row.top + 22, row.left + 70, row.top + 76), 16.0f, t.wall2);
+        renderer_.draw_icon(Icon::RoomTv, row.left + 43, row.top + 49, 28, t.ink);
+        renderer_.draw_text(rm.name, D2D1::RectF(row.left + 88, row.top + 24, row.right - 220, row.top + 52), t.ink, 16.0f, DWRITE_FONT_WEIGHT_BOLD);
         std::string desc = provider_label(rm.provider) + " · " + (rm.description.empty() ? "欢迎加入，一起分享屏幕。" : rm.description);
-        renderer_.draw_text(desc, D2D1::RectF(row.left + 84, row.top + 44, row.right - 220, row.top + 68), t.muted, 12.5f);
+        renderer_.draw_text(desc, D2D1::RectF(row.left + 88, row.top + 50, row.right - 220, row.top + 74), t.muted, 12.0f);
         std::string presence = !rm.joinable ? "需更新到 v" + rm.min_version
                                : rm.online_count > 0 ? std::to_string(rm.online_count) + " 人在线"
                                                      : "空房间 · " + std::to_string(std::max(1LL, (rm.closes_at - util::now_ms() + 59999) / 60000)) + " 分钟后关闭";
-        renderer_.draw_text(presence, D2D1::RectF(row.right - 210, row.top, row.right - 68, row.bottom), t.muted, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Right);
-        renderer_.draw_icon(Icon::ArrowRight, row.right - 48, row.top + 42, 16, t.muted);
-        if (rm.is_owner) {
-          D2D1_RECT_F del_r{row.right - 34, row.top + 26, row.right - 6, row.top + 58};
-          draw_icon_btn(del_r, Icon::Close, false, false, [this, rm] { removing_room_ = rm; modal_ = Modal::RemoveRoom; mark_dirty(); });
-          add_hit(D2D1::RectF(row.left, row.top, del_r.left - 4, row.bottom), [this, rm] { join_room(rm); });
-        } else {
-          add_hit(row, [this, rm] { join_room(rm); });
+        renderer_.draw_text(presence, D2D1::RectF(row.right - 220, row.top, row.right - 76, row.bottom), t.muted, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Right);
+        renderer_.draw_icon(Icon::ArrowRight, row.right - 56, row.top + 49, 17, t.ink);
+        if (hit_row.bottom > hit_row.top) {
+          if (rm.is_owner) {
+            D2D1_RECT_F del_r{row.right - 38, std::max(row.top + 33, list_rect.top + 2.0f), row.right - 10, std::min(row.top + 65, list_rect.bottom - 2.0f)};
+            if (del_r.bottom > del_r.top + 10.0f) {
+              draw_icon_btn(del_r, Icon::Close, false, false, [this, rm] { removing_room_ = rm; modal_ = Modal::RemoveRoom; mark_dirty(); });
+              add_tooltip(del_r, "关闭房间：" + rm.name);
+            }
+            add_hit(D2D1::RectF(hit_row.left, hit_row.top, del_r.left - 4, hit_row.bottom), [this, rm] { join_room(rm); });
+          } else {
+            add_hit(hit_row, [this, rm] { join_room(rm); });
+          }
+          if (!rm.joinable && !rm.min_version.empty()) {
+            add_tooltip(hit_row, "该房间由 v" + rm.min_version + " 创建，请更新后再进入。");
+          }
         }
       }
-      ry += 86.0f;
+      ry += row_h;
+    }
+    // Thin scrollbar thumb when list overflows
+    if (max_lobby_scroll_ > 0.5f) {
+      float track_top = list_rect.top + 18.0f;
+      float track_bot = list_rect.bottom - 18.0f;
+      float track_h = std::max(24.0f, track_bot - track_top);
+      float thumb_h = std::max(28.0f, track_h * (list_h / natural_h));
+      float thumb_y = track_top + (track_h - thumb_h) * (lobby_scroll_ / max_lobby_scroll_);
+      renderer_.fill_round(D2D1::RectF(list_rect.right - 9.0f, thumb_y, list_rect.right - 5.0f, thumb_y + thumb_h), 2.0f, D2D1::ColorF(t.muted.r, t.muted.g, t.muted.b, 0.45f));
     }
   }
   renderer_.pop_clip();
+  renderer_.stroke_round(list_rect, 24.0f, t.ink, 2.3f);
 
-  renderer_.draw_text("房间空置 15 分钟自动关闭 · 每位成员都能同时共享 · 运行时内存 " + std::to_string(static_cast<int>(mem_mb_)) + " MB",
-                      D2D1::RectF(left, H - 42, right, H - 14), t.muted, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
+  // Exact .sw-footnote positioning: directly beneath the room list card (margin-top: 22px), clamped inside viewport
+  float foot_cy = std::min(H - 22.0f, list_rect.bottom + 28.0f);
+  float foot_cx = (left + right) * 0.5f;
+  std::string foot_txt = "房间空置 15 分钟自动关闭 · 每位成员都能同时共享";
+  float ftw = renderer_.measure_text_width(foot_txt, 11.5f);
+  renderer_.draw_icon(Icon::Clock, foot_cx - ftw * 0.5f - 10.0f, foot_cy, 13.0f, t.muted, 1.6f);
+  renderer_.draw_text(foot_txt, D2D1::RectF(foot_cx - ftw * 0.5f + 2.0f, foot_cy - 12.0f, foot_cx + ftw * 0.5f + 20.0f, foot_cy + 12.0f), t.muted, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left);
 }
 
 void AppUI::draw_status_page() {
   const Theme& t = theme();
   draw_header();
-  float W = renderer_.width();
-  float cw = std::min(1000.0f, W - 48.0f);
+  float W = renderer_.width(), H = renderer_.height();
+  float cw = std::min(1040.0f, W - 48.0f);
   float left = (W - cw) * 0.5f;
   float right = left + cw;
   float y = 84.0f;
 
   renderer_.draw_text("服务状态", D2D1::RectF(left, y, right - 240, y + 38), t.ink, 30.0f, DWRITE_FONT_WEIGHT_BOLD);
   renderer_.draw_text("查看各 RTC 服务的用量和资源包余量。", D2D1::RectF(left, y + 40, right - 240, y + 62), t.muted, 13.0f);
-  draw_button(D2D1::RectF(right - 216, y + 10, right - 110, y + 50), "返回大厅", Icon::ChevronLeft, false, false, false, false, [this] { view_ = View::Lobby; mark_dirty(); }, true);
-  draw_button(D2D1::RectF(right - 98, y + 10, right, y + 50), "刷新", Icon::Refresh, false, false, false, false, [this] { refresh_service_status(); }, true);
-  y += 88.0f;
+  std::string back_lbl = (status_return_view_ == View::Room) ? "返回房间" : "返回大厅";
+  draw_button(D2D1::RectF(right - 220, y + 6, right - 110, y + 52), back_lbl, Icon::ChevronLeft, false, false, false, false, [this] { view_ = status_return_view_; mark_dirty(); }, true);
+  draw_button(D2D1::RectF(right - 98, y + 6, right, y + 52), "刷新", Icon::Refresh, false, false, false, false, [this] { refresh_service_status(); }, true);
+  y += 74.0f;
 
-  float gap = 16.0f;
-  float card_w = (cw - gap) * 0.5f;
-  float card_h = 196.0f;
+  // Scrollable container for 2-section UsageDetails cards (fits 100% cleanly inside 1280x860 client area)
+  std::vector<int> cfg_idx;
   for (int i = 0; i < 4; ++i) {
-    float cx = left + (i % 2) * (card_w + gap);
-    float cy = y + (i / 2) * (card_h + gap);
-    D2D1_RECT_F card{cx, cy, cx + card_w, cy + card_h};
-    renderer_.draw_panel(card, 18.0f, t, false);
-    const auto& u = status_.providers[i];
-    std::string title = provider_label(kProviderOrder[i]);
-    if (provider_recommended(kProviderOrder[i])) title += "  推荐";
-    renderer_.draw_text(title, D2D1::RectF(cx + 18, cy + 16, card.right - 18, cy + 40), t.ink, 15.0f, DWRITE_FONT_WEIGHT_BOLD);
-    draw_progress(D2D1::RectF(cx + 18, cy + 50, card.right - 18, cy + 60), u);
-    std::string rem = u.status == "ok" ? ("预计可用 " + util::format_amount(u.remaining, u.has_remaining) + " / " + util::format_amount(u.total, u.has_total) + " " + u.unit) : usage_message(u);
-    renderer_.draw_text(rem, D2D1::RectF(cx + 18, cy + 72, card.right - 18, cy + 96), u.is_low_balance() ? t.danger : t.ink, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    renderer_.draw_text("本月本地估算用量：" + util::format_amount(u.local_used, true) + " " + u.unit, D2D1::RectF(cx + 18, cy + 100, card.right - 18, cy + 122), t.muted, 12.0f);
-    if (!u.basis.empty()) {
-      renderer_.draw_text(u.basis, D2D1::RectF(cx + 18, cy + 126, card.right - 18, cy + 154), t.muted, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, false);
-    }
-    if (u.is_low_balance()) {
-      renderer_.draw_text("已达到 500 分钟保护线，暂不可选择。", D2D1::RectF(cx + 18, cy + 160, card.right - 18, cy + 184), t.danger, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    }
+    if (providers_configured_[i]) cfg_idx.push_back(i);
   }
+  if (!any_provider_configured_ && cfg_idx.empty()) {
+    max_status_scroll_ = 0.0f;
+    status_scroll_ = 0.0f;
+    renderer_.draw_text("暂无已配置的 RTC 服务商。", D2D1::RectF(left, y + 20.0f, right, y + 50.0f), t.muted, 13.5f);
+    return;
+  }
+  if (!status_.loaded) {
+    max_status_scroll_ = 0.0f;
+    status_scroll_ = 0.0f;
+    renderer_.draw_text(status_.error ? "状态查询失败，请稍后重试。" : "正在查询…",
+                        D2D1::RectF(left, y + 20.0f, right, y + 50.0f), status_.error ? t.danger : t.muted, 13.5f);
+    return;
+  }
+
+  D2D1_RECT_F view_r{left - 4.0f, y, right + 10.0f, H - 8.0f};
+  float gap = 12.0f;
+  float card_w = (cw - gap) * 0.5f;
+  float card_h = 286.0f;
+  int rows_cnt = std::max(1, static_cast<int>((cfg_idx.size() + 1) / 2));
+  float total_h = static_cast<float>(rows_cnt) * card_h + static_cast<float>(rows_cnt - 1) * gap + 48.0f;
+  float avail_h = std::max(160.0f, view_r.bottom - view_r.top);
+  max_status_scroll_ = std::max(0.0f, total_h - avail_h);
+  status_scroll_ = std::clamp(status_scroll_, 0.0f, max_status_scroll_);
+
+  renderer_.set_clip(view_r);
+  float sy0 = y - status_scroll_;
+  for (size_t pos = 0; pos < cfg_idx.size(); ++pos) {
+    int i = cfg_idx[pos];
+    float cx = left + (pos % 2) * (card_w + gap);
+    float cy = sy0 + (pos / 2) * (card_h + gap);
+    D2D1_RECT_F card{cx, cy, cx + card_w, cy + card_h};
+    if (card.bottom < view_r.top || card.top > view_r.bottom) continue;
+
+    renderer_.fill_round(card, 16.0f, t.wall);
+    renderer_.stroke_round(card, 16.0f, t.line, 1.0f);
+    const auto& u = status_.providers[i];
+    float px = card.left + 16.0f, pr = card.right - 16.0f;
+    float iy = card.top + 10.0f;
+
+    std::string pname = provider_label(kProviderOrder[i]);
+    renderer_.draw_text(pname, D2D1::RectF(px, iy, pr - 52, iy + 22), t.ink, 14.0f, DWRITE_FONT_WEIGHT_BOLD);
+    if (provider_recommended(kProviderOrder[i])) {
+      float nw = renderer_.measure_text_width(pname, 14.0f, DWRITE_FONT_WEIGHT_BOLD);
+      D2D1_RECT_F badge{px + nw + 8.0f, iy + 2.0f, px + nw + 46.0f, iy + 20.0f};
+      renderer_.fill_round(badge, 9.0f, D2D1::ColorF(t.live.r, t.live.g, t.live.b, 0.16f));
+      renderer_.draw_text("推荐", badge, t.live, 10.5f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Center);
+    }
+    iy += 26.0f;
+
+    auto kv = [&](float row_y, const std::string& k, const std::string& v, bool danger_v = false) {
+      renderer_.draw_text(k, D2D1::RectF(px, row_y, px + 140, row_y + 17), t.muted, 11.8f);
+      renderer_.draw_text(v, D2D1::RectF(px + 130, row_y, pr, row_y + 17), danger_v ? t.danger : t.ink, 11.8f, DWRITE_FONT_WEIGHT_SEMI_BOLD, TextAlign::Right, true, true, true);
+    };
+
+    // Section 1: Supplier query
+    bool usage_est = (u.supplier_kind == "usage_estimate");
+    bool console_q = (u.supplier_kind == "console_quota");
+    std::string s_title = usage_est ? "供应商用量统计" : (console_q ? "控制台免费余量" : "供应商查询");
+    renderer_.draw_text(s_title, D2D1::RectF(px, iy, pr, iy + 17), t.muted, 11.8f, DWRITE_FONT_WEIGHT_BOLD);
+    iy += 18.0f;
+    bool s_avail = u.has_supplier && (u.supplier_status == "ok" || (usage_est && u.supplier_status == "partial")) && u.supplier_has_remaining && u.supplier_has_total && u.supplier_total > 0.0;
+    draw_progress_raw(D2D1::RectF(px, iy, pr, iy + 8), s_avail, u.supplier_remaining, u.supplier_total, u.supplier_remaining <= 500.0);
+    iy += 12.0f;
+    if (u.has_supplier && (u.supplier_status == "ok" || (usage_est && u.supplier_status == "partial"))) {
+      if (u.supplier_has_remaining) {
+        kv(iy, usage_est ? "估算剩余" : "剩余", util::format_amount(u.supplier_remaining, true) + " " + u.unit);
+        iy += 17.0f;
+        kv(iy, (usage_est || console_q) ? "每月估算额度" : "总额度", util::format_amount(u.supplier_total, u.supplier_has_total) + " " + u.unit);
+        iy += 17.0f;
+      }
+      if (u.supplier_has_used) {
+        kv(iy, usage_est ? "已统计用量" : (console_q ? "推算已用" : "已用"), util::format_amount(u.supplier_used, true) + " " + u.unit);
+        iy += 17.0f;
+      }
+    } else {
+      UsageInfo su;
+      su.status = u.has_supplier ? u.supplier_status : "unavailable";
+      renderer_.draw_text(usage_message(su), D2D1::RectF(px, iy, pr, iy + 20), t.muted, 11.8f);
+      iy += 22.0f;
+    }
+
+    // Divider between Section 1 & Section 2
+    iy = card.top + 124.0f;
+    renderer_.draw_line(px, iy, pr, iy, t.line, 1.0f);
+    iy += 8.0f;
+
+    // Section 2: Local estimation & 500-min reserve protection
+    renderer_.draw_text("本地估算与保护", D2D1::RectF(px, iy, pr, iy + 17), t.muted, 11.8f, DWRITE_FONT_WEIGHT_BOLD);
+    iy += 18.0f;
+    draw_progress(D2D1::RectF(px, iy, pr, iy + 8), u);
+    iy += 12.0f;
+    kv(iy, "预计可用", u.has_remaining ? (util::format_amount(u.remaining, true) + " " + u.unit) : "—", u.is_low_balance());
+    iy += 17.0f;
+    kv(iy, "本月本地用量", util::format_amount(u.local_used, true) + " " + u.unit);
+    iy += 18.0f;
+    renderer_.draw_text(u.basis.empty() ? "等待数据" : u.basis, D2D1::RectF(px, iy, pr, iy + 17), t.muted, 11.2f);
+    iy += 16.0f;
+    if (u.is_low_balance()) {
+      renderer_.draw_text("已达到 500 分钟保护线，暂不可选择。", D2D1::RectF(px, iy, pr, iy + 17), t.danger, 11.2f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    }
+
+    // Section 3: Usage note at card bottom
+    renderer_.draw_line(px, card.bottom - 44.0f, pr, card.bottom - 44.0f, t.line, 1.0f);
+    std::string note;
+    if (usage_est) {
+      note = "来源：供应商用量统计。";
+      if (!u.from.empty() && !u.to.empty()) note += " 查询范围：" + u.from + " 至 " + u.to + "。";
+      if (u.delay_hours >= 0) note += " 数据约延迟 " + std::to_string(u.delay_hours) + " 小时。";
+      note += " 余量按每月 10,000 分钟推算。";
+    } else if (console_q) {
+      note = "来源：即构控制台当月免费余量；总额度及已用量按每月 10,000 分钟推算。";
+    } else {
+      note = "供应商查询结果暂不可用。";
+    }
+    renderer_.draw_text(note, D2D1::RectF(px, card.bottom - 41.0f, pr, card.bottom - 6.0f), t.muted, 10.6f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, false);
+  }
+
+  float note_y = sy0 + static_cast<float>(rows_cnt) * card_h + static_cast<float>(rows_cnt - 1) * gap + 4.0f;
+  std::string foot_note = "上方为供应商查询数据，下方是用于房间保护的本地估算。火山数据按应用统计，不等于资源包实际余额，最终以账单为准。预计剩余达到或低于 500 分钟时关闭该服务商的房间。";
+  if (status_.cache_seconds > 0) foot_note += " 缓存 " + std::to_string(status_.cache_seconds) + " 秒。";
+  renderer_.draw_text(foot_note,
+                      D2D1::RectF(left + 12.0f, note_y, right - 12.0f, note_y + 38.0f), t.muted, 11.2f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center, false);
+
+  if (max_status_scroll_ > 0.5f) {
+    float track_h = view_r.bottom - view_r.top - 16.0f;
+    float thumb_h = std::max(28.0f, track_h * (avail_h / total_h));
+    float thumb_y = view_r.top + 8.0f + (track_h - thumb_h) * (status_scroll_ / max_status_scroll_);
+    renderer_.fill_round(D2D1::RectF(view_r.right - 6.0f, thumb_y, view_r.right - 2.0f, thumb_y + thumb_h), 2.0f, D2D1::ColorF(t.muted.r, t.muted.g, t.muted.b, 0.45f));
+  }
+  renderer_.pop_clip();
 }
 
 void AppUI::draw_room() {
   const Theme& t = theme();
   float W = renderer_.width(), H = renderer_.height();
-  bool wide = config_.prefs.wide || fullscreen_;
-  if (!fullscreen_) draw_header();
 
-  float top = fullscreen_ ? 12.0f : 62.0f;
-  float max_w = wide ? (W - 36.0f) : std::min(960.0f, W - 40.0f);
-  float left = (W - max_w) * 0.5f;
-  float right = left + max_w;
+  // Fullscreen mode: exact match to Web .lr-tv-screen:fullscreen — 100% viewport canvas, no bezel/header/dock
+  if (fullscreen_) {
+    D2D1_RECT_F screen{0.0f, 0.0f, W, H};
+    renderer_.fill_rect(screen, t.stage);
+    if (renderer_.has_video()) {
+      renderer_.draw_video(screen, config_.prefs.fit, 0.0f);
+    } else {
+      float sx = W * 0.5f, sy = H * 0.5f;
+      renderer_.draw_icon(rtc_connecting_ ? Icon::Loader : Icon::Tv, sx, sy - 16, 48, hex(0x91A6C4), 2.0f, anim_time_ * 4.0f);
+      std::string target_name;
+      for (const auto& p : participants_) if (p.uid == selected_uid_) { target_name = p.name; break; }
+      std::string msg = rtc_connecting_ ? "正在连接媒体…"
+                                        : (!target_name.empty() ? (target_name + " 暂未共享画面") : "等待大家分享画面");
+      renderer_.draw_text(msg, D2D1::RectF(20, sy + 20, W - 20, sy + 48), hex(0xC7D4E6), 15.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
+    }
+    D2D1_RECT_F pb{0.0f, H - 56.0f, W, H};
+    renderer_.fill_vertical_gradient(pb, hex(0x101722, 0.0f), hex(0x101722, 0.78f), 0.0f);
+    std::string watch_lbl = "选择下方成员，切换共享画面";
+    if (renderer_.has_video()) {
+      std::string target_name = "共享画面";
+      for (const auto& p : participants_) if (p.uid == selected_uid_) { target_name = p.name; break; }
+      watch_lbl = std::string(paused_ ? "已暂停 · " : "正在观看 · ") + target_name + (selected_uid_ == my_uid_ ? "（你）" : "");
+    }
+    renderer_.draw_text(watch_lbl, D2D1::RectF(18, pb.top + 10, pb.right - 435, pb.bottom), hex(0xFFFFFF, 0.92f), 12.0f);
+    float bx = pb.right - 14.0f;
+    float pby = pb.bottom - 42.0f;
+    auto pbtn = [&](Icon icon, bool active, bool disabled, std::function<void()> fn) {
+      D2D1_RECT_F br{bx - 32, pby, bx, pby + 32};
+      draw_icon_btn(br, icon, active, disabled, std::move(fn), true);
+      bx -= 36.0f;
+    };
+    pbtn(Icon::Contract, true, false, [this] { on_fullscreen_toggle(); });
+    D2D1_RECT_F fit_group{bx - 102, pby, bx + 2, pby + 32};
+    renderer_.fill_round(fit_group, 10.0f, hex(0xFFFFFF, 0.10f));
+    draw_icon_btn(D2D1::RectF(bx - 30, pby + 2, bx, pby + 30), Icon::FitFill, config_.prefs.fit == "fill", false, [this] { config_.prefs.fit = "fill"; config_.save(); mark_dirty(); }, true);
+    draw_icon_btn(D2D1::RectF(bx - 64, pby + 2, bx - 34, pby + 30), Icon::FitCover, config_.prefs.fit == "cover", false, [this] { config_.prefs.fit = "cover"; config_.save(); mark_dirty(); }, true);
+    draw_icon_btn(D2D1::RectF(bx - 98, pby + 2, bx - 68, pby + 30), Icon::FitContain, config_.prefs.fit == "contain", false, [this] { config_.prefs.fit = "contain"; config_.save(); mark_dirty(); }, true);
+    bx -= 110.0f;
+    pbtn(Icon::Pip, false, true, [] {});
+    pbtn(Icon::Sliders, false, false, [this] { draft_prefs_ = config_.prefs; modal_ = Modal::Settings; mark_dirty(); });
+    pbtn(Icon::SwitchSource, false, false, [this] { modal_ = Modal::Members; mark_dirty(); });
+    renderer_.draw_line(bx + 2, pby + 7, bx + 2, pby + 25, hex(0xFFFFFF, 0.24f), 1.0f);
+    bx -= 8.0f;
+    draw_slider(D2D1::RectF(bx - 68, pby + 6, bx, pby + 26), config_.prefs.volume, 0, 100, [this](int v) {
+      config_.prefs.volume = v;
+      volc_.set_playback_volume(config_.prefs.muted ? 0 : v);
+      config_.save();
+      mark_dirty();
+    }, true);
+    bx -= 76.0f;
+    pbtn(config_.prefs.muted ? Icon::SpeakerOff : Icon::Speaker, config_.prefs.muted, false, [this] {
+      config_.prefs.muted = !config_.prefs.muted;
+      volc_.set_playback_volume(config_.prefs.muted ? 0 : config_.prefs.volume);
+      config_.save();
+      mark_dirty();
+    });
+    pbtn(paused_ ? Icon::Play : Icon::Pause, paused_, !renderer_.has_video(), [this] { paused_ = !paused_; mark_dirty(); });
+    return;
+  }
 
-  if (!wide) {
-    renderer_.draw_text(current_room_.name, D2D1::RectF(left, top, right - 180, top + 24), t.ink, 16.0f, DWRITE_FONT_WEIGHT_BOLD);
+  draw_header();
+
+  // Compute BOTH Normal and Wide target rectangles so switching animates smoothly over 240ms
+  // and BOTH modes strictly adapt to any window size without clipping the bottom dock or couch!
+  bool compact_h = (H < 700.0f);
+  bool tiny_h = (H < 640.0f);
+  float couch_h = tiny_h ? 80.0f : (compact_h ? 86.0f : 96.0f);
+  float deck_h = tiny_h ? 46.0f : 50.0f;
+  float dock_h = tiny_h ? 48.0f : 52.0f;
+
+  // Normal mode target geometry
+  float norm_max_w = std::min(960.0f, W - 40.0f);
+  float norm_heading_top = tiny_h ? 54.0f : 60.0f;
+  float norm_tv_top = tiny_h ? 96.0f : 104.0f;
+  // Exact vertical budget below tv_h: 36(bezel) + gap + dock_h + gap + caption + gap + couch_h + gap + footer + gap + deck_h + margin
+  float norm_below = 36.0f + (tiny_h ? 6.0f : 10.0f) + dock_h + 6.0f + 16.0f + 4.0f + couch_h + 6.0f + 24.0f + (tiny_h ? 6.0f : 10.0f) + deck_h + 8.0f;
+  float norm_avail_h = std::max(140.0f, H - norm_tv_top - norm_below);
+  float norm_tv_w = std::min(norm_max_w - 24.0f, norm_avail_h * 16.0f / 9.0f);
+  float norm_tv_h = norm_tv_w * 9.0f / 16.0f;
+
+  // Wide/Theater mode target geometry (TV + full 52px dock ALWAYS fit inside [62, H - 14]!)
+  float wide_max_w = std::min(1600.0f, W - 36.0f);
+  float wide_area_top = 62.0f;
+  float wide_below = 36.0f + 12.0f + dock_h + 14.0f;  // 114px
+  float wide_avail_h = std::max(160.0f, H - wide_area_top - wide_below);
+  float wide_tv_w = std::min(wide_max_w - 24.0f, wide_avail_h * 16.0f / 9.0f);
+  float wide_tv_h = wide_tv_w * 9.0f / 16.0f;
+  float wide_group_h = wide_tv_h + 36.0f + 12.0f + dock_h;
+  float wide_tv_top = wide_area_top + std::max(0.0f, (H - wide_area_top - 14.0f - wide_group_h) * 0.5f);
+
+  float wt = std::clamp(wide_t_, 0.0f, 1.0f);
+  float tv_top = norm_tv_top + (wide_tv_top - norm_tv_top) * wt;
+  float tv_w = norm_tv_w + (wide_tv_w - norm_tv_w) * wt;
+  float tv_h = norm_tv_h + (wide_tv_h - norm_tv_h) * wt;
+  float tv_x = (W - tv_w) * 0.5f;
+  D2D1_RECT_F tv_frame{tv_x - 12, tv_top, tv_x + tv_w + 12, tv_top + tv_h + 36};
+  D2D1_RECT_F screen{tv_x, tv_top + 12, tv_x + tv_w, tv_top + 12 + tv_h};
+  float left = tv_frame.left;
+  float right = tv_frame.right;
+
+  // Heading fades cleanly out during Wide transition
+  float chrome_a = 1.0f - wt;
+  if (chrome_a > 0.02f) {
+    D2D1_COLOR_F h_ink{t.ink.r, t.ink.g, t.ink.b, t.ink.a * chrome_a};
+    D2D1_COLOR_F h_mut{t.muted.r, t.muted.g, t.muted.b, t.muted.a * chrome_a};
+    float hy = norm_heading_top - wt * 10.0f;
+    renderer_.draw_text(current_room_.name, D2D1::RectF(left, hy, right - 150, hy + 24), h_ink, 16.0f, DWRITE_FONT_WEIGHT_BOLD);
     renderer_.draw_text(current_room_.description.empty() ? "每个人都可以分享，点击成员切换观看。" : current_room_.description,
-                        D2D1::RectF(left, top + 22, right - 180, top + 40), t.muted, 11.5f);
+                        D2D1::RectF(left, hy + 22, right - 140, hy + 40), h_mut, 11.5f);
     int sharing_count = 0;
     for (const auto& p : participants_) if (p.sharing) sharing_count++;
     renderer_.draw_text(std::to_string(participants_.size()) + " 人在线 · " + std::to_string(sharing_count) + " 路共享",
-                        D2D1::RectF(right - 180, top + 10, right, top + 34), t.muted, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Right);
-    top += 48.0f;
+                        D2D1::RectF(right - 180, hy + 10, right, hy + 34), h_mut, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Right);
   }
+  renderer_.draw_tv_bezel(tv_frame, screen, t, rtc_connected_, rtc_connecting_, anim_time_);
 
-  float bottom_reserve = wide ? 86.0f : 210.0f;
-  float avail_h = std::max(220.0f, H - top - bottom_reserve);
-  float tv_w = std::min(max_w, avail_h * 16.0f / 9.0f);
-  float tv_h = tv_w * 9.0f / 16.0f;
-  float tv_x = (W - tv_w) * 0.5f;
-  D2D1_RECT_F tv_frame{tv_x - 8, top, tv_x + tv_w + 8, top + tv_h + 16};
-  renderer_.draw_panel(tv_frame, 22.0f, t, true);
-
-  D2D1_RECT_F screen{tv_x, top + 8, tv_x + tv_w, top + 8 + tv_h};
-  renderer_.fill_round(screen, 14.0f, t.stage);
   if (renderer_.has_video()) {
-    renderer_.draw_video(screen, config_.prefs.fit, 14.0f);
+    // Exact .lr-tv-screen.is-on CRT unfold animation (0 -> 1 over 360ms)
+    D2D1_RECT_F vrect = screen;
+    if (crt_anim_t_ < 0.998f) {
+      float p = crt_anim_t_;
+      float sy = p < 0.55f ? (0.04f + 0.98f * (p / 0.55f)) : (1.02f - 0.02f * ((p - 0.55f) / 0.45f));
+      float cy_s = (screen.top + screen.bottom) * 0.5f;
+      float hh = (screen.bottom - screen.top) * 0.5f * std::min(1.0f, sy);
+      vrect = D2D1::RectF(screen.left, cy_s - hh, screen.right, cy_s + hh);
+    }
+    renderer_.draw_video(vrect, config_.prefs.fit, 12.0f);
+    if (crt_anim_t_ < 0.55f) {
+      float flash = (1.0f - crt_anim_t_ / 0.55f) * 0.35f;
+      renderer_.fill_round(vrect, 8.0f, hex(0xFFFFFF, flash));
+    }
   } else {
+    // Exact StageOverlay.tsx has-comic layout: Comic strip + 40px .lr-tv-big circle + bold 14.5px message
     float sx = (screen.left + screen.right) * 0.5f;
-    float sy = (screen.top + screen.bottom) * 0.5f;
-    renderer_.draw_icon(rtc_connecting_ ? Icon::Loader : Icon::Tv, sx, sy - 16, 44, hex(0x91A6C4), 2.0f, anim_time_ * 4.0f);
-    std::string msg = rtc_connecting_ ? "正在连接媒体…" : (selected_uid_ ? "暂未收到该成员的共享画面" : "等待大家分享画面");
-    renderer_.draw_text(msg, D2D1::RectF(screen.left + 20, sy + 18, screen.right - 20, sy + 46), hex(0xC7D4E6), 14.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
+    float sy = (screen.top + screen.bottom) * 0.5f - 14.0f;
+    float comic_w = std::min(300.0f, tv_w * 0.58f);
+    float comic_h = comic_w * 96.0f / 320.0f;
+    if (tv_h >= 210.0f) {
+      renderer_.draw_stage_comic(sx, sy - 22.0f, comic_w, rtc_connecting_, anim_time_);
+    } else {
+      comic_h = 0.0f;
+    }
+    std::string target_name;
+    for (const auto& p : participants_) if (p.uid == selected_uid_) { target_name = p.name; break; }
+    std::string msg = rtc_connecting_ ? "正在连接媒体…"
+                                      : (!target_name.empty() ? (target_name + " 暂未共享画面") : "等待大家分享画面");
+    float mtw = renderer_.measure_text_width(msg, 14.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    float row_y = sy - 22.0f + comic_h * 0.5f + 28.0f;
+    if (tv_h < 210.0f) row_y = sy + 6.0f;
+    float row_w = 40.0f + 10.0f + mtw;
+    float rx0 = sx - row_w * 0.5f;
+    renderer_.draw_circle(rx0 + 20.0f, row_y, 20.0f, hex(0xFFFFFF, 0.07f));
+    renderer_.stroke_circle(rx0 + 20.0f, row_y, 20.0f, hex(0xDFE8F2), 2.5f);
+    renderer_.draw_icon(rtc_connecting_ ? Icon::Loader : Icon::Tv, rx0 + 20.0f, row_y, 19.0f, hex(0xFFFFFF), 2.0f, anim_time_ * 4.5f);
+    renderer_.draw_text(msg, D2D1::RectF(rx0 + 50.0f, row_y - 14.0f, rx0 + 50.0f + mtw + 8.0f, row_y + 14.0f), hex(0xDFE8F2), 14.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, TextAlign::Left);
   }
 
-  // Bottom playback overlay bar on TV
-  D2D1_RECT_F pb{screen.left, screen.bottom - 48, screen.right, screen.bottom};
-  renderer_.fill_round(pb, 0.0f, hex(0x101722, 0.68f));
+  // Bottom playback overlay bar clipped inside screen recess
+  D2D1_RECT_F pb{screen.left, screen.bottom - 52, screen.right, screen.bottom};
+  renderer_.set_clip(D2D1::RectF(screen.left, screen.bottom - 52, screen.right, screen.bottom));
+  renderer_.fill_vertical_gradient(D2D1::RectF(pb.left, pb.top - 12, pb.right, pb.bottom), hex(0x101722, 0.0f), hex(0x101722, 0.72f), 8.0f);
+  renderer_.pop_clip();
   std::string watch_lbl = "选择下方成员，切换共享画面";
   if (renderer_.has_video()) {
     std::string target_name = "共享画面";
     for (const auto& p : participants_) if (p.uid == selected_uid_) { target_name = p.name; break; }
     watch_lbl = std::string(paused_ ? "已暂停 · " : "正在观看 · ") + target_name + (selected_uid_ == my_uid_ ? "（你）" : "");
   }
-  renderer_.draw_text(watch_lbl, D2D1::RectF(pb.left + 16, pb.top, pb.right - 390, pb.bottom), hex(0xFFFFFF, 0.92f), 11.5f);
-
-  float bx = pb.right - 12.0f;
-  auto pbtn = [&](Icon icon, bool active, bool disabled, std::function<void()> fn) {
-    D2D1_RECT_F br{bx - 32, pb.top + 8, bx, pb.top + 40};
-    draw_icon_btn(br, icon, active, disabled, std::move(fn), true);
-    bx -= 38.0f;
-  };
-  pbtn(fullscreen_ ? Icon::Contract : Icon::Expand, fullscreen_, false, [this] { on_fullscreen_toggle(); });
-  if (!fullscreen_) {
-    pbtn(Icon::Theater, config_.prefs.wide, false, [this] { config_.prefs.wide = !config_.prefs.wide; config_.save(); mark_dirty(); });
+  if (tv_w >= 580.0f) {
+    renderer_.draw_text(watch_lbl, D2D1::RectF(pb.left + 16, pb.top + 8, pb.right - 458, pb.bottom), hex(0xFFFFFF, 0.92f), 11.5f);
   }
-  pbtn(Icon::FitFill, config_.prefs.fit == "fill", false, [this] { config_.prefs.fit = "fill"; config_.save(); mark_dirty(); });
-  pbtn(Icon::FitCover, config_.prefs.fit == "cover", false, [this] { config_.prefs.fit = "cover"; config_.save(); mark_dirty(); });
-  pbtn(Icon::FitContain, config_.prefs.fit == "contain", false, [this] { config_.prefs.fit = "contain"; config_.save(); mark_dirty(); });
-  pbtn(Icon::Sliders, false, false, [this] { draft_prefs_ = config_.prefs; modal_ = Modal::Settings; mark_dirty(); });
-  bx -= 8.0f;
-  draw_slider(D2D1::RectF(bx - 74, pb.top + 14, bx, pb.top + 34), config_.prefs.volume, 0, 100, [this](int v) {
-    config_.prefs.volume = v;
-    volc_.set_playback_volume(config_.prefs.muted ? 0 : v);
+
+  bool tight_pb = (tv_w < 480.0f);
+  bool hide_vol_slider = (tv_w < 380.0f);
+  float btn_sz = tight_pb ? 26.0f : 32.0f;
+  float btn_step = tight_pb ? 29.0f : 36.0f;
+  float bx = pb.right - (tight_pb ? 6.0f : 12.0f);
+  float pby = pb.bottom - (tight_pb ? 34.0f : 40.0f);
+  auto pbtn = [&](Icon icon, bool active, bool disabled, const std::string& tip, std::function<void()> fn) {
+    D2D1_RECT_F br{bx - btn_sz, pby, bx, pby + btn_sz};
+    draw_icon_btn(br, icon, active, disabled, std::move(fn), true);
+    add_tooltip(br, tip);
+    bx -= btn_step;
+  };
+  pbtn(Icon::Expand, false, false, "全屏观看", [this] { on_fullscreen_toggle(); });
+  pbtn(config_.prefs.wide ? Icon::TheaterExit : Icon::Theater, config_.prefs.wide, false, config_.prefs.wide ? "退出宽屏" : "宽屏模式", [this] {
+    config_.prefs.wide = !config_.prefs.wide;
     config_.save();
     mark_dirty();
-  }, true);
-  bx -= 82.0f;
-  pbtn(config_.prefs.muted ? Icon::SpeakerOff : Icon::Speaker, config_.prefs.muted, false, [this] {
+  });
+  // Grouped fit pill capsule (.sw-fit-group)
+  float fit_bw = tight_pb ? 24.0f : 30.0f;
+  float fit_step = tight_pb ? 26.0f : 34.0f;
+  float fit_w = fit_step * 2.0f + fit_bw + 6.0f;
+  D2D1_RECT_F fit_group{bx - fit_w + 4.0f, pby, bx + 2.0f, pby + btn_sz};
+  renderer_.fill_round(fit_group, 11.0f, hex(0xFFFFFF, 0.09f));
+  D2D1_RECT_F r_fill{bx - fit_bw, pby + 2, bx, pby + btn_sz - 2};
+  D2D1_RECT_F r_cov{bx - fit_step - fit_bw, pby + 2, bx - fit_step, pby + btn_sz - 2};
+  D2D1_RECT_F r_con{bx - fit_step * 2.0f - fit_bw, pby + 2, bx - fit_step * 2.0f, pby + btn_sz - 2};
+  draw_icon_btn(r_fill, Icon::FitFill, config_.prefs.fit == "fill", false, [this] { config_.prefs.fit = "fill"; config_.save(); mark_dirty(); }, true);
+  add_tooltip(r_fill, "拉伸铺满");
+  draw_icon_btn(r_cov, Icon::FitCover, config_.prefs.fit == "cover", false, [this] { config_.prefs.fit = "cover"; config_.save(); mark_dirty(); }, true);
+  add_tooltip(r_cov, "等比铺满");
+  draw_icon_btn(r_con, Icon::FitContain, config_.prefs.fit == "contain", false, [this] { config_.prefs.fit = "contain"; config_.save(); mark_dirty(); }, true);
+  add_tooltip(r_con, "完整显示");
+  bx -= fit_w + 4.0f;
+  if (!hide_vol_slider) {
+    pbtn(Icon::Pip, false, true, "原生窗口暂不支持悬浮小窗", [] {});
+  }
+  pbtn(Icon::Sliders, false, false, "播放设置", [this] { draft_prefs_ = config_.prefs; modal_ = Modal::Settings; mark_dirty(); });
+  pbtn(Icon::SwitchSource, false, false, "观看选项", [this] { modal_ = Modal::Members; mark_dirty(); });
+  // Separator
+  renderer_.draw_line(bx + 2, pby + 6, bx + 2, pby + btn_sz - 6, hex(0xFFFFFF, 0.24f), 1.0f);
+  bx -= 8.0f;
+  if (!hide_vol_slider) {
+    float vol_w = tight_pb ? 40.0f : 68.0f;
+    draw_slider(D2D1::RectF(bx - vol_w, pby + 6, bx, pby + btn_sz - 6), config_.prefs.volume, 0, 100, [this](int v) {
+      config_.prefs.volume = v;
+      volc_.set_playback_volume(config_.prefs.muted ? 0 : v);
+      config_.save();
+      mark_dirty();
+    }, true);
+    bx -= vol_w + 8.0f;
+  }
+  pbtn(config_.prefs.muted ? Icon::SpeakerOff : Icon::Speaker, config_.prefs.muted, false, config_.prefs.muted ? "取消静音" : "静音", [this] {
     config_.prefs.muted = !config_.prefs.muted;
     volc_.set_playback_volume(config_.prefs.muted ? 0 : config_.prefs.volume);
     config_.save();
     mark_dirty();
   });
-  pbtn(paused_ ? Icon::Play : Icon::Pause, paused_, !renderer_.has_video(), [this] { paused_ = !paused_; mark_dirty(); });
+  pbtn(paused_ ? Icon::Play : Icon::Pause, paused_, !renderer_.has_video(), paused_ ? "播放" : "暂停本机播放", [this] { paused_ = !paused_; mark_dirty(); });
 
-  // Control dock capsule
-  float dy = tv_frame.bottom + 14.0f;
-  float dock_w = 576.0f;
-  D2D1_RECT_F dock{(W - dock_w) * 0.5f, dy, (W + dock_w) * 0.5f, dy + 52.0f};
-  renderer_.draw_panel(dock, 22.0f, t, true);
-  float dx = dock.left + 8.0f;
-  if (sharing_) {
-    draw_button(D2D1::RectF(dx, dock.top + 6, dx + 114, dock.bottom - 6), "停止共享", Icon::Stop, false, true, false, false, [this] { stop_share(); }, true);
-  } else {
-    draw_button(D2D1::RectF(dx, dock.top + 6, dx + 114, dock.bottom - 6), "开始共享", Icon::Share, true, false, false, rtc_connecting_, [this] { open_capture_picker(); }, true);
+  // Control dock capsule (.lr-host-share-controls) — exact vertical divider between action & tool docks
+  float dy = std::min(tv_frame.bottom + (10.0f + 2.0f * wt), H - dock_h - 14.0f);
+  float dock_w = std::min(W - 40.0f, 670.0f);
+  D2D1_RECT_F dock{(W - dock_w) * 0.5f, dy, (W + dock_w) * 0.5f, dy + dock_h};
+  renderer_.fill_round(D2D1::RectF(dock.left, dock.top + 3, dock.right, dock.bottom + 3), 20.0f, hex(0x29374A, t.dark ? 0.25f : 0.08f));
+  renderer_.fill_round(dock, 20.0f, t.paper);
+  renderer_.stroke_round(dock, 20.0f, t.control_edge, 1.0f);
+
+  float dx = dock.left + 7.0f;
+  D2D1_RECT_F share_btn{dx, dock.top + 6, dx + 112, dock.bottom - 6};
+  {
+    bool sh_hover = !rtc_connecting_ && pt_in_rect(mouse_x_, mouse_y_, share_btn);
+    bool sh_press = sh_hover && mouse_down_;
+    float sht = spring(anim_key("shbh", 0, 0), sh_hover ? 1.0f : 0.0f, 340.0f, 22.0f);
+    float spt = tween(anim_key("shbp", 0, 0), sh_press ? 1.0f : 0.0f, 32.0f);
+    D2D1_RECT_F sdr{share_btn.left, share_btn.top - 1.5f * sht + 3.0f * spt, share_btn.right, share_btn.bottom - 1.5f * sht + 3.0f * spt};
+    if (sharing_) {
+      // Exact .lr-media-controls .lr-btn.is-danger: transparent at rest, subtle tint hover, var(--danger) ink
+      D2D1_COLOR_F sbg = D2D1::ColorF(t.danger.r, t.danger.g, t.danger.b, 0.12f * std::clamp(sht, 0.0f, 1.0f));
+      if (sbg.a > 0.005f) renderer_.fill_round(sdr, 12.0f, sbg);
+      renderer_.draw_icon(Icon::Stop, sdr.left + 22, (sdr.top + sdr.bottom) * 0.5f, 17, t.danger);
+      renderer_.draw_text("停止共享", D2D1::RectF(sdr.left + 36, sdr.top, sdr.right - 8, sdr.bottom), t.danger, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, TextAlign::Center);
+    } else {
+      D2D1_COLOR_F sbg = mix(mix(t.primary, hex(0x000000), 0.88f), t.primary, std::clamp(sht, 0.0f, 1.0f));
+      renderer_.fill_round(sdr, 12.0f, sbg);
+      renderer_.draw_icon(Icon::Share, sdr.left + 22, (sdr.top + sdr.bottom) * 0.5f, 17, t.primary_ink);
+      renderer_.draw_text("开始共享", D2D1::RectF(sdr.left + 36, sdr.top, sdr.right - 8, sdr.bottom), t.primary_ink, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, TextAlign::Center);
+    }
+    if (!rtc_connecting_) add_hit(share_btn, [this] { if (sharing_) stop_share(); else open_capture_picker(); });
+    add_tooltip(share_btn, sharing_ ? "停止共享画面与声音" : "选择屏幕或程序窗口开始共享");
   }
-  dx += 124.0f;
-  draw_button(D2D1::RectF(dx, dock.top + 6, dx + 76, dock.bottom - 6), "设置", Icon::Sliders, false, false, true, false, [this] { draft_prefs_ = config_.prefs; modal_ = Modal::Settings; mark_dirty(); }, true); dx += 82.0f;
-  draw_button(D2D1::RectF(dx, dock.top + 6, dx + 98, dock.bottom - 6), "复制邀请", Icon::Link, false, false, true, false, [this] { copy_invite(); }, true); dx += 104.0f;
-  draw_button(D2D1::RectF(dx, dock.top + 6, dx + 76, dock.bottom - 6), "刷新", Icon::Refresh, false, false, true, false, [this] { send_presence(); mark_dirty(); }, true); dx += 82.0f;
-  draw_button(D2D1::RectF(dx, dock.top + 6, dx + 76, dock.bottom - 6), "成员", Icon::Users, false, false, true, false, [this] { modal_ = Modal::Members; mark_dirty(); }, true); dx += 82.0f;
-  draw_button(D2D1::RectF(dx, dock.top + 6, dock.right - 8, dock.bottom - 6), "离开", Icon::ArrowLeft, false, false, true, false, [this] { leave_room(); }, true);
+  dx += 119.0f;
+  // .lr-host-action-dock + .lr-host-tool-dock vertical divider (1px solid var(--control-edge))
+  renderer_.draw_line(dx, dock.top + 10.0f, dx, dock.bottom - 10.0f, t.control_edge, 1.0f);
+  dx += 7.0f;
 
-  if (wide) return;
+  draw_button(D2D1::RectF(dx, dock.top + 6, dx + 98, dock.bottom - 6), "分享设置", Icon::Sliders, false, false, true, false, [this] { draft_prefs_ = config_.prefs; modal_ = Modal::Settings; mark_dirty(); }, true, true); dx += 102.0f;
+  draw_button(D2D1::RectF(dx, dock.top + 6, dx + 118, dock.bottom - 6), "复制邀请链接", Icon::Link, false, false, true, false, [this] { copy_invite(); }, true, true); dx += 122.0f;
+  draw_button(D2D1::RectF(dx, dock.top + 6, dx + 74, dock.bottom - 6), "刷新", Icon::Refresh, false, false, true, false, [this] { send_presence(); mark_dirty(); }, true, true); dx += 78.0f;
+  draw_button(D2D1::RectF(dx, dock.top + 6, dx + 74, dock.bottom - 6), "成员", Icon::Users, false, false, true, false, [this] { modal_ = Modal::Members; mark_dirty(); }, true, true); dx += 78.0f;
+  draw_button(D2D1::RectF(dx, dock.top + 6, dock.right - 8, dock.bottom - 6), "离开房间", Icon::ArrowLeft, false, false, true, false, [this] { leave_room(); }, true, true);
 
-  // Couch / member seat strip
-  float ry = dock.bottom + 14.0f;
-  renderer_.draw_text("选择成员可切换观看，你自己的共享会继续。", D2D1::RectF(left, ry, right, ry + 18), t.muted, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
-  ry += 24.0f;
-  float mx = left;
-  for (const auto& p : participants_) {
-    std::string label = p.name + (p.uid == my_uid_ ? "（你）" : "") + (p.sharing ? " · 共享中" : "");
-    float tw = renderer_.measure_text_width(label, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    float pw = tw + 46.0f;
-    if (mx + pw > right) break;
-    D2D1_RECT_F seat{mx, ry, mx + pw, ry + 38.0f};
+  // Hide couch & deck cleanly once Wide mode finishes transitioning
+  if (wt > 0.72f) return;
+
+  // Living-room couch with exact Pawn.tsx characters, HostMark crown & Web selection box
+  float ry = dock.bottom + 6.0f + wt * 22.0f;
+  renderer_.draw_text("选择成员可切换观看，你自己的共享会继续。", D2D1::RectF(left, ry, right, ry + 18), D2D1::ColorF(t.muted.r, t.muted.g, t.muted.b, chrome_a), 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
+  ry += 20.0f;
+  int count = std::max(1, static_cast<int>(participants_.size()));
+  int shown = std::min(count, 8);
+  float couch_w = std::min(norm_max_w - 40.0f, std::max(280.0f, shown * 76.0f + 68.0f));
+  float couch_x = (W - couch_w) * 0.5f;
+  renderer_.draw_couch_bench(couch_x, ry + 2.0f, couch_w, couch_h, config_.dark_theme);
+
+  float slot_w = (couch_w - 68.0f) / std::max(1, shown);
+  float pawn_cy = ry + couch_h * 0.43f;
+  for (int i = 0; i < static_cast<int>(participants_.size()) && i < shown; ++i) {
+    const auto& p = participants_[i];
+    float px = couch_x + 34.0f + (i + 0.5f) * slot_w;
     bool sel = (p.uid == selected_uid_);
-    renderer_.fill_round(seat, 14.0f, sel ? t.control_selected : t.paper);
-    renderer_.stroke_round(seat, 14.0f, sel ? t.action : t.line, sel ? 1.8f : 1.0f);
-    renderer_.draw_circle(seat.left + 16, seat.top + 19, 6.0f, p.sharing ? t.live : t.idle);
-    renderer_.draw_text(label, D2D1::RectF(seat.left + 28, seat.top, seat.right - 12, seat.bottom), sel ? t.control_selected_ink : t.ink, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    add_hit(seat, [this, uid = p.uid] { select_participant(uid); });
-    mx += pw + 10.0f;
+    D2D1_RECT_F phit{px - 36.0f, ry + 4.0f, px + 36.0f, ry + couch_h};
+    bool phov = modal_ == Modal::None && pt_in_rect(mouse_x_, mouse_y_, phit);
+    float target_lift = sel ? -5.0f : (phov ? -3.0f : 0.0f);
+    float lift = spring(anim_key("pwnl", static_cast<int64_t>(p.uid), 0), target_lift, 320.0f, 20.0f);
+    float sel_a = tween(anim_key("pwns", static_cast<int64_t>(p.uid), 0), sel ? 1.0f : 0.0f, 20.0f);
+    D2D1_COLOR_F pcolor = participant_color(std::to_string(p.uid));
+
+    // .lr-pawn-name pill (7px radius, paper fill, ink bold text)
+    float nw = std::min(70.0f, renderer_.measure_text_width(p.name, 11.0f, p.is_owner ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_SEMI_BOLD) + 14.0f);
+    D2D1_RECT_F np{px - nw * 0.5f, pawn_cy + 21.0f + lift, px + nw * 0.5f, pawn_cy + 40.0f + lift};
+
+    if (sel_a > 0.02f) {
+      D2D1_RECT_F sel_box{std::min(px - 26.0f, np.left - 5.0f), pawn_cy - 28.0f + lift, std::max(px + 26.0f, np.right + 5.0f), np.bottom + 4.0f};
+      renderer_.stroke_round(sel_box, 13.0f, D2D1::ColorF(t.ink.r, t.ink.g, t.ink.b, sel_a * chrome_a), 2.3f);
+    }
+
+    renderer_.draw_pawn(px, pawn_cy, pcolor, p.is_owner, p.uid == my_uid_, lift, p.uid, anim_time_);
+
+    renderer_.fill_round(D2D1::RectF(np.left, np.top + 1.0f, np.right, np.bottom + 1.0f), 7.0f, hex(0x000000, 0.14f));
+    renderer_.fill_round(np, 7.0f, t.paper);
+    renderer_.draw_text(p.name, np, t.ink, 11.0f, p.is_owner ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_SEMI_BOLD, TextAlign::Center);
+    if (!p.is_owner) {
+      renderer_.draw_circle(px + 16.0f, pawn_cy - 17.0f + lift, 4.5f, p.sharing ? t.live : t.idle);
+      renderer_.stroke_circle(px + 16.0f, pawn_cy - 17.0f + lift, 4.5f, t.wall, 1.8f);
+    }
+
+    if (wt < 0.2f) {
+      add_hit(phit, [this, uid = p.uid] { select_participant(uid); });
+      std::string ptip = p.name + (p.uid == my_uid_ ? "（你）" : "") + (p.is_owner ? " · 房主" : "") + (p.sharing ? " · 正在共享" : " · 已在房间");
+      add_tooltip(phit, ptip);
+    }
   }
 
-  // Bottom Deck
-  D2D1_RECT_F deck{left, H - 56, right, H - 14};
-  renderer_.draw_panel(deck, 14.0f, t, false);
-  renderer_.draw_icon(Icon::Tv, deck.left + 22, (deck.top + deck.bottom) * 0.5f, 16, t.muted);
-  renderer_.draw_text(util::to_upper(current_room_.id), D2D1::RectF(deck.left + 38, deck.top, deck.left + 200, deck.bottom), t.muted, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, true, true, true);
+  // Couch footer (.lr-couch-footer): pill count + 房间成员 button
+  float fy = ry + couch_h + 6.0f;
+  D2D1_RECT_F cnt_pill{W * 0.5f - 66.0f, fy, W * 0.5f - 18.0f, fy + 24.0f};
+  renderer_.fill_round(cnt_pill, 12.0f, t.paper);
+  renderer_.stroke_round(cnt_pill, 12.0f, t.wall2, 1.0f);
+  renderer_.draw_icon(Icon::Users, cnt_pill.left + 13.0f, fy + 12.0f, 13.0f, t.muted);
+  renderer_.draw_text(std::to_string(participants_.size()), D2D1::RectF(cnt_pill.left + 22.0f, fy, cnt_pill.right - 6.0f, fy + 24.0f), t.ink, 11.5f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Center, true, true, true);
+  draw_button(D2D1::RectF(W * 0.5f - 10.0f, fy, W * 0.5f + 86.0f, fy + 24.0f), "房间成员", Icon::Users, false, false, true, false, [this] { modal_ = Modal::Members; mark_dirty(); }, true);
+
+  // Bottom Deck pill bar (.lr-deck > .lr-row) aligned to norm_max_w
+  float deck_left = (W - norm_max_w) * 0.5f;
+  float deck_top = H - deck_h - 10.0f + wt * 28.0f;
+  D2D1_RECT_F deck{deck_left, deck_top, deck_left + norm_max_w, deck_top + deck_h};
+  renderer_.fill_round(deck, 24.0f, t.paper);
+  renderer_.stroke_round(deck, 24.0f, t.control_edge, 1.0f);
+  renderer_.draw_icon(Icon::Tv, deck.left + 28, (deck.top + deck.bottom) * 0.5f, 16, t.muted);
+  renderer_.draw_text(util::to_upper(current_room_.id), D2D1::RectF(deck.left + 46, deck.top, deck.left + 162, deck.bottom), t.muted, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, true, true, true);
+  float nw = 0;
+  draw_name_tag(deck.left + 158, deck.top + 5, config_.username, std::to_string(my_uid_), nw);
   char res_txt[96];
   std::snprintf(res_txt, sizeof(res_txt), "内存 %.0f MB · CPU %.1f%%", mem_mb_, cpu_pct_);
-  renderer_.draw_text(res_txt, D2D1::RectF(deck.left + 160, deck.top, deck.right - 290, deck.bottom), t.muted, 11.5f);
-  float drx = deck.right - 10.0f;
+  renderer_.draw_text(res_txt, D2D1::RectF(deck.left + 172 + nw, deck.top, deck.right - 340, deck.bottom), t.muted, 11.5f);
+  float drx = deck.right - 14.0f;
+  // Exact <details className="sw-invite"><summary>邀请链接</summary> disclosure trigger + popover URL card
+  D2D1_RECT_F inv_btn{drx - 94, deck.top + 5, drx, deck.bottom - 5};
+  bool inv_hov = modal_ == Modal::None && pt_in_rect(mouse_x_, mouse_y_, inv_btn);
+  if (inv_hov || invite_popover_open_) {
+    renderer_.fill_round(inv_btn, 12.0f, t.control_hover);
+  }
+  renderer_.draw_text(invite_popover_open_ ? "▾ 邀请链接" : "▸ 邀请链接", inv_btn, t.ink, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, TextAlign::Center);
+  add_hit(inv_btn, [this] { invite_popover_open_ = !invite_popover_open_; mark_dirty(); });
+  drx -= 104.0f;
   if (current_room_.is_owner) {
-    draw_button(D2D1::RectF(drx - 94, deck.top + 6, drx, deck.bottom - 6), "编辑房间", Icon::Pencil, false, false, true, false, [this] {
+    draw_button(D2D1::RectF(drx - 100, deck.top + 6, drx, deck.bottom - 6), "编辑房间", Icon::Pencil, false, false, false, false, [this] {
       edit_name_ = current_room_.name;
       edit_desc_ = current_room_.description;
       modal_ = Modal::EditRoom;
       focused_input_ = "room_name";
       mark_dirty();
     }, true);
-    drx -= 100.0f;
+    drx -= 110.0f;
   }
-  draw_button(D2D1::RectF(drx - 96, deck.top + 6, drx, deck.bottom - 6), "连接详情", Icon::Gauge, false, false, true, false, [this] { modal_ = Modal::Connection; mark_dirty(); }, true);
+  draw_button(D2D1::RectF(drx - 106, deck.top + 6, drx, deck.bottom - 6), "连接详情", Icon::Gauge, false, false, false, false, [this] { modal_ = Modal::Connection; mark_dirty(); }, true);
+
+  // Floating .sw-invite[open] .lr-invite-url popover card directly above trigger
+  if (invite_popover_open_ && modal_ == Modal::None) {
+    std::string url = config_.server_url + "/#room=" + current_room_.id;
+    D2D1_RECT_F pop{inv_btn.right - 344.0f, inv_btn.top - 56.0f, inv_btn.right, inv_btn.top - 6.0f};
+    renderer_.draw_shadow_round(pop, 14.0f, t.dark ? 0.36f : 0.14f);
+    renderer_.fill_round(pop, 14.0f, t.paper);
+    renderer_.stroke_round(pop, 14.0f, t.control_edge, 1.0f);
+    D2D1_RECT_F url_box{pop.left + 8.0f, pop.top + 8.0f, pop.right - 8.0f, pop.bottom - 8.0f};
+    renderer_.fill_round(url_box, 8.0f, t.wall2);
+    renderer_.stroke_dashed_round(url_box, 8.0f, t.control_edge, 1.3f);
+    renderer_.draw_text(url, D2D1::RectF(url_box.left + 10.0f, url_box.top, url_box.right - 10.0f, url_box.bottom), t.ink, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, true, true, true);
+    add_hit(pop, [this] { copy_invite(); invite_popover_open_ = false; mark_dirty(); });
+    add_tooltip(pop, "点击复制邀请链接");
+  }
 }
 
 void AppUI::draw_notice() {
-  if (notice_msg_.empty()) return;
+  if (notice_msg_.empty() || notice_anim_t_ <= 0.01f) return;
   const Theme& t = theme();
   float W = renderer_.width(), H = renderer_.height();
-  float tw = std::min(W - 80.0f, renderer_.measure_text_width(notice_msg_, 13.0f, DWRITE_FONT_WEIGHT_MEDIUM) + 74.0f);
-  D2D1_RECT_F r{(W - tw) * 0.5f, H - 62, (W + tw) * 0.5f, H - 18};
-  renderer_.draw_shadow_round(r, 22.0f, 0.25f);
-  renderer_.fill_round(r, 22.0f, t.paper);
-  renderer_.stroke_round(r, 22.0f, notice_error_ ? t.danger : t.live, 1.5f);
-  renderer_.draw_icon(notice_error_ ? Icon::Alert : Icon::Check, r.left + 22, (r.top + r.bottom) * 0.5f, 16, notice_error_ ? t.danger : t.live);
-  renderer_.draw_text(notice_msg_, D2D1::RectF(r.left + 38, r.top, r.right - 36, r.bottom), t.ink, 12.5f, DWRITE_FONT_WEIGHT_MEDIUM);
-  draw_icon_btn(D2D1::RectF(r.right - 32, r.top + 8, r.right - 6, r.bottom - 8), Icon::Close, false, false, [this] { notice_msg_.clear(); mark_dirty(); });
+  float slide = (1.0f - notice_anim_t_) * 16.0f;
+  float alpha = std::clamp(notice_anim_t_, 0.0f, 1.0f);
+  float tw = std::min(W - 80.0f, renderer_.measure_text_width(notice_msg_, 13.0f, DWRITE_FONT_WEIGHT_MEDIUM) + 76.0f);
+  D2D1_RECT_F r{(W - tw) * 0.5f, H - 62.0f + slide, (W + tw) * 0.5f, H - 18.0f + slide};
+  D2D1_COLOR_F tone = notice_error_ ? t.danger : t.live;
+  D2D1_COLOR_F bg = mix(t.paper, tone, 0.94f);
+  bg.a *= alpha;
+  D2D1_COLOR_F border = D2D1::ColorF(tone.r, tone.g, tone.b, alpha);
+  D2D1_COLOR_F ink_a = D2D1::ColorF(t.ink.r, t.ink.g, t.ink.b, alpha);
+  renderer_.draw_shadow_round(r, 22.0f, 0.28f * alpha);
+  renderer_.fill_round(r, 22.0f, bg);
+  renderer_.stroke_round(r, 22.0f, border, 2.0f);
+  renderer_.draw_icon(notice_error_ ? Icon::Alert : Icon::Check, r.left + 22, (r.top + r.bottom) * 0.5f, 16, border);
+  renderer_.draw_text(notice_msg_, D2D1::RectF(r.left + 38, r.top, r.right - 36, r.bottom), ink_a, 12.5f, DWRITE_FONT_WEIGHT_MEDIUM);
+  draw_icon_btn(D2D1::RectF(r.right - 32, r.top + 8, r.right - 6, r.bottom - 8), Icon::Close, false, false, [this] { notice_msg_.clear(); notice_anim_t_ = 0.0f; mark_dirty(); });
 }
 
 void AppUI::draw_modal_backdrop(const D2D1_RECT_F& card) {
@@ -1647,8 +2864,17 @@ void AppUI::draw_modal_backdrop(const D2D1_RECT_F& card) {
   hits_.clear();
   sliders_.clear();
   inputs_.clear();
-  renderer_.fill_rect(D2D1::RectF(0, 0, W, H), t.backdrop);
+  tooltips_.clear();
+  float a = std::clamp(modal_anim_t_, 0.0f, 1.0f);
+  renderer_.fill_rect(D2D1::RectF(0, 0, W, H), D2D1::ColorF(t.backdrop.r, t.backdrop.g, t.backdrop.b, t.backdrop.a * a));
   add_hit(D2D1::RectF(0, 0, W, H), [this] { modal_ = Modal::None; focused_input_.clear(); mark_dirty(); });
+  if (a < 0.998f) {
+    float cx = (card.left + card.right) * 0.5f;
+    float cy = (card.top + card.bottom) * 0.5f;
+    float sc = 0.965f + 0.035f * a;
+    float ty = (1.0f - a) * 10.0f;
+    renderer_.push_transform(D2D1::Matrix3x2F::Scale(sc, sc, D2D1::Point2F(cx, cy)) * D2D1::Matrix3x2F::Translation(0.0f, ty));
+  }
   renderer_.draw_panel(card, 24.0f, t, true);
   // Absorb clicks inside the dialog card
   add_hit(card, [] {});
@@ -1658,27 +2884,38 @@ void AppUI::draw_modal_create_edit() {
   const Theme& t = theme();
   bool editing = (modal_ == Modal::EditRoom);
   float W = renderer_.width(), H = renderer_.height();
+  int cfg_count = 0;
+  for (int i = 0; i < 4; ++i) if (providers_configured_[i]) ++cfg_count;
   float cw = std::min(540.0f, W - 40.0f);
-  float ch = editing ? 360.0f : 610.0f;
+  float ch = editing ? 396.0f : std::min(H - 28.0f, 478.0f + static_cast<float>(cfg_count) * 62.0f);
   D2D1_RECT_F card{(W - cw) * 0.5f, (H - ch) * 0.5f, (W + cw) * 0.5f, (H + ch) * 0.5f};
   draw_modal_backdrop(card);
 
   float px = card.left + 26, pr = card.right - 26, y = card.top + 22;
   renderer_.draw_text(editing ? "编辑房间" : "给大家留个位置。", D2D1::RectF(px, y, pr - 40, y + 32), t.ink, 20.0f, DWRITE_FONT_WEIGHT_BOLD);
   draw_icon_btn(D2D1::RectF(pr - 34, y, pr, y + 34), Icon::Close, false, false, [this] { modal_ = Modal::None; focused_input_.clear(); mark_dirty(); });
-  y += 48;
+  y += 46;
 
-  renderer_.draw_text(editing ? "房间名称" : "房间名称（选填）", D2D1::RectF(px, y, pr, y + 20), t.ink, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-  draw_input("room_name", D2D1::RectF(px, y + 24, pr, y + 68), edit_name_, editing ? "请输入房间名称" : "留空使用用户名：" + config_.username, Icon::Tv, false, false, 40);
-  y += 82;
+  // Stacked Web .sw-form <label> ("房间名称" + <small>选填</small> on next line)
+  renderer_.draw_text("房间名称", D2D1::RectF(px, y, pr, y + 18), t.ink, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+  y += 20.0f;
+  if (!editing) {
+    renderer_.draw_text("选填", D2D1::RectF(px, y, pr, y + 16), t.muted, 11.5f);
+    y += 19.0f;
+  }
+  draw_input("room_name", D2D1::RectF(px, y, pr, y + 44), edit_name_, editing ? "请输入房间名称" : "留空使用用户名：" + config_.username, Icon::Tv, false, false, 40);
+  y += 56.0f;
 
-  renderer_.draw_text("房间描述（选填）", D2D1::RectF(px, y, pr, y + 20), t.ink, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-  draw_input("room_desc", D2D1::RectF(px, y + 24, pr, y + 98), edit_desc_, "正在分享什么，想一起做什么？", Icon::None, false, true, 160);
-  y += 114;
+  renderer_.draw_text("房间描述", D2D1::RectF(px, y, pr, y + 18), t.ink, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+  y += 20.0f;
+  renderer_.draw_text("选填", D2D1::RectF(px, y, pr, y + 16), t.muted, 11.5f);
+  y += 19.0f;
+  draw_input("room_desc", D2D1::RectF(px, y, pr, y + 74), edit_desc_, "正在分享什么，想一起做什么？", Icon::None, false, true, 160);
+  y += 88.0f;
 
   if (!editing) {
-    renderer_.draw_text("RTC 服务商", D2D1::RectF(px, y, pr, y + 20), t.ink, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    y += 26;
+    renderer_.draw_text("RTC 服务商", D2D1::RectF(px, y, pr, y + 20), t.ink, 13.0f, DWRITE_FONT_WEIGHT_BOLD);
+    y += 26.0f;
     for (int i = 0; i < 4; ++i) {
       if (!providers_configured_[i]) continue;
       std::string key = kProviderOrder[i];
@@ -1686,23 +2923,45 @@ void AppUI::draw_modal_create_edit() {
       bool low = u.is_low_balance();
       bool sel = (edit_provider_ == key);
       D2D1_RECT_F row{px, y, pr, y + 54};
-      renderer_.fill_round(row, 12.0f, sel ? t.control_selected : t.paper);
-      renderer_.stroke_round(row, 12.0f, sel ? t.action : t.line, sel ? 1.6f : 1.0f);
-      renderer_.stroke_circle(row.left + 18, row.top + 27, 7.0f, sel ? t.action : t.control_edge, 1.8f);
-      if (sel) renderer_.draw_circle(row.left + 18, row.top + 27, 3.8f, t.action);
+      // Exact .sw-provider-list label: paper card + 1px var(--line) border, opacity .55 when disabled
+      float row_a = low ? 0.55f : 1.0f;
+      D2D1_COLOR_F edge_c{t.line.r, t.line.g, t.line.b, t.line.a * row_a};
+      renderer_.fill_round(row, 10.0f, D2D1::ColorF(t.paper.r, t.paper.g, t.paper.b, t.paper.a * row_a));
+      renderer_.stroke_round(row, 10.0f, edge_c, 1.0f);
+      // Standard browser-style blue radio dot
+      D2D1_COLOR_F radio_ring = sel ? (t.dark ? hex(0x82B1FF, row_a) : D2D1::ColorF(t.primary.r, t.primary.g, t.primary.b, row_a))
+                                    : D2D1::ColorF(t.muted.r, t.muted.g, t.muted.b, t.muted.a * row_a);
+      if (sel) {
+        renderer_.draw_circle(row.left + 19, row.top + 27, 7.2f, radio_ring);
+        renderer_.draw_circle(row.left + 19, row.top + 27, 5.2f, t.paper);
+        renderer_.draw_circle(row.left + 19, row.top + 27, 3.6f, radio_ring);
+      } else {
+        renderer_.stroke_circle(row.left + 19, row.top + 27, 6.6f, radio_ring, 1.5f);
+      }
       std::string name = provider_label(key);
-      if (provider_recommended(key)) name += "  · 推荐";
-      renderer_.draw_text(name, D2D1::RectF(row.left + 34, row.top + 7, row.left + 210, row.top + 28), low ? t.muted : t.ink, 13.0f, DWRITE_FONT_WEIGHT_BOLD);
-      std::string bal = u.status == "ok" ? ("预计剩余 " + util::format_amount(u.remaining, u.has_remaining) + " / " + util::format_amount(u.total, u.has_total) + " " + u.unit + (low ? " · 500 分钟保护" : "")) : usage_message(u);
-      renderer_.draw_text(bal, D2D1::RectF(row.left + 180, row.top + 7, row.right - 12, row.top + 28), low ? t.danger : t.muted, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Right);
-      draw_progress(D2D1::RectF(row.left + 34, row.top + 35, row.right - 12, row.top + 42), u);
+      float nw = renderer_.measure_text_width(name, 13.0f, DWRITE_FONT_WEIGHT_BOLD);
+      renderer_.draw_text(name, D2D1::RectF(row.left + 36, row.top + 7, row.left + 46 + nw, row.top + 28), D2D1::ColorF(t.ink.r, t.ink.g, t.ink.b, t.ink.a * row_a), 13.0f, DWRITE_FONT_WEIGHT_BOLD);
+      if (provider_recommended(key)) {
+        D2D1_RECT_F badge{row.left + 42 + nw, row.top + 10, row.left + 80 + nw, row.top + 26};
+        renderer_.fill_round(badge, 8.0f, D2D1::ColorF(t.live.r, t.live.g, t.live.b, 0.15f * row_a));
+        renderer_.draw_text("推荐", badge, D2D1::ColorF(t.live.r, t.live.g, t.live.b, t.live.a * row_a), 10.5f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Center);
+      }
+      std::string bal = u.status == "ok" ? ("预计剩余 " + util::format_amount(u.remaining, u.has_remaining) + " / " + util::format_amount(u.total, u.has_total) + " " + u.unit + (low ? " · 达到 500 分钟保护线" : "")) : usage_message(u);
+      D2D1_COLOR_F bal_col = low ? t.danger : t.muted;
+      bal_col.a *= row_a;
+      renderer_.draw_text(bal, D2D1::RectF(row.left + 170, row.top + 7, row.right - 12, row.top + 28), bal_col, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Right);
+      draw_progress(D2D1::RectF(row.left + 36, row.top + 36, row.right - 12, row.top + 43), u);
       if (!low) add_hit(row, [this, key] { edit_provider_ = key; mark_dirty(); });
-      y += 62;
+      y += 62.0f;
     }
-    renderer_.draw_text("余量达到或低于 500 分钟时不可选择；创建后不可更改服务商。", D2D1::RectF(px, y, pr, y + 20), t.muted, 11.5f);
+    renderer_.draw_text("余量达到或低于 500 分钟时不可选择；同一房间的成员使用同一家服务商，创建后不可更改。",
+                        D2D1::RectF(px, y + 2, pr, y + 36), t.muted, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, false);
+    y += 40.0f;
   }
+  renderer_.draw_text("房间会出现在大厅，空置 15 分钟后自动关闭。", D2D1::RectF(px, y, pr, y + 18), t.muted, 11.5f);
 
-  draw_button(D2D1::RectF(pr - 150, card.bottom - 62, pr, card.bottom - 20), editing ? "保存修改" : "创建并进入", Icon::ArrowRight, true, false, false, busy_.load(), [this] { save_room(); });
+  bool block_submit = busy_.load() || (!editing && (!any_provider_configured_ || status_.find(edit_provider_).is_low_balance()));
+  draw_button(D2D1::RectF(pr - 150, card.bottom - 62, pr, card.bottom - 20), editing ? "保存修改" : "创建并进入", Icon::ArrowRight, true, false, false, block_submit, [this] { save_room(); });
 }
 
 void AppUI::draw_modal_join_invite() {
@@ -1722,87 +2981,231 @@ void AppUI::draw_modal_settings() {
   const Theme& t = theme();
   bool is_zego = (current_room_.provider == "zego");
   float W = renderer_.width(), H = renderer_.height();
-  float cw = std::min(780.0f, W - 40.0f), ch = std::min(620.0f, H - 40.0f);
+  float cw = std::min(820.0f, W - 28.0f);
+  float natural_ch = (settings_tab_ == 1) ? 524.0f : (settings_details_open_ ? 748.0f : 374.0f);
+  float ch = std::min(H - 28.0f, natural_ch);
   D2D1_RECT_F card{(W - cw) * 0.5f, (H - ch) * 0.5f, (W + cw) * 0.5f, (H + ch) * 0.5f};
   draw_modal_backdrop(card);
-  float px = card.left + 26, pr = card.right - 26, y = card.top + 20;
-  renderer_.draw_text("共享与观看设置", D2D1::RectF(px, y, pr - 40, y + 32), t.ink, 20.0f, DWRITE_FONT_WEIGHT_BOLD);
-  draw_icon_btn(D2D1::RectF(pr - 34, y, pr, y + 34), Icon::Close, false, false, [this] { modal_ = Modal::None; mark_dirty(); });
-  y += 46;
 
-  // 3 Preset tiles
-  struct Preset { const char* name; const char* res; int fps; int br; const char* desc; };
-  Preset presets[] = {{"轻量", "720", 30, 3000, "720p 30帧"}, {"高清", "1080", 30, 5000, "1080p 30帧"}, {"高帧率", "1080", 60, 16000, "1080p 60帧"}};
-  float tw = (pr - px - 24) / 3.0f;
-  for (int i = 0; i < 3; ++i) {
-    D2D1_RECT_F tr{px + i * (tw + 12), y, px + i * (tw + 12) + tw, y + 66};
-    bool sel = draft_prefs_.bitrate_mode == "auto" && draft_prefs_.resolution == presets[i].res && draft_prefs_.fps == presets[i].fps;
-    renderer_.fill_round(tr, 14.0f, sel ? t.control_selected : t.wall);
-    renderer_.stroke_round(tr, 14.0f, sel ? t.action : t.line, sel ? 1.8f : 1.0f);
-    renderer_.draw_text(presets[i].name, D2D1::RectF(tr.left, tr.top + 10, tr.right, tr.top + 36), sel ? t.control_selected_ink : t.ink, 14.0f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Center);
-    renderer_.draw_text(presets[i].desc, D2D1::RectF(tr.left, tr.top + 36, tr.right, tr.top + 56), t.muted, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
-    add_hit(tr, [this, p = presets[i]] { draft_prefs_.resolution = p.res; draft_prefs_.fps = p.fps; draft_prefs_.bitrate = p.br; draft_prefs_.bitrate_mode = "auto"; mark_dirty(); });
+  float px = card.left + 26, pr = card.right - 26;
+  renderer_.draw_text("共享与观看设置", D2D1::RectF(px, card.top + 22, pr - 44, card.top + 54), t.ink, 20.0f, DWRITE_FONT_WEIGHT_BOLD);
+  draw_icon_btn(D2D1::RectF(pr - 36, card.top + 22, pr, card.top + 58), Icon::Close, false, false, [this] { modal_ = Modal::None; mark_dirty(); });
+
+  // Scrollable interior between header and footer (.sw-dialog overflow-y: auto)
+  D2D1_RECT_F body_r{card.left + 4.0f, card.top + 64.0f, card.right - 4.0f, card.bottom - 74.0f};
+  float body_h = std::max(80.0f, body_r.bottom - body_r.top);
+
+  float content_h = 0.0f;
+  if (settings_tab_ == 0) {
+    content_h = settings_details_open_ ? 580.0f : 226.0f;
+  } else {
+    content_h = 376.0f;
   }
-  y += 82;
+  max_modal_scroll_ = std::max(0.0f, content_h - body_h);
+  modal_scroll_ = std::clamp(modal_scroll_, 0.0f, max_modal_scroll_);
 
-  renderer_.draw_text("目标分辨率", D2D1::RectF(px, y, pr, y + 20), t.ink, 12.5f, DWRITE_FONT_WEIGHT_BOLD);
-  y += 24;
-  std::vector<std::pair<std::string, std::string>> res_opts = {{"480", "480p"}, {"720", "720p"}, {"1080", "1080p"}};
-  if (!is_zego) { res_opts.push_back({"1440", "1440p"}); res_opts.push_back({"native", "原画"}); }
-  float x = px;
-  for (const auto& [val, lbl] : res_opts) {
-    draw_chip(D2D1::RectF(x, y, x + 78, y + 34), lbl, draft_prefs_.resolution == val, false, [this, val] { draft_prefs_.resolution = val; mark_dirty(); });
-    x += 86;
-  }
-  if (is_zego) renderer_.draw_text("即构最高 1080P / 10 Mbps", D2D1::RectF(x + 8, y, pr, y + 34), t.muted, 11.5f);
-  y += 48;
+  renderer_.set_clip(body_r);
+  float y = body_r.top + 4.0f - modal_scroll_;
 
-  renderer_.draw_text("目标帧率", D2D1::RectF(px, y, px + 340, y + 20), t.ink, 12.5f, DWRITE_FONT_WEIGHT_BOLD);
-  renderer_.draw_text("弱网优化", D2D1::RectF(px + 370, y, pr, y + 20), t.ink, 12.5f, DWRITE_FONT_WEIGHT_BOLD);
-  y += 24;
-  int fps_vals[] = {15, 24, 30, 60};
-  x = px;
-  for (int fv : fps_vals) {
-    draw_chip(D2D1::RectF(x, y, x + 74, y + 34), std::to_string(fv) + " fps", draft_prefs_.fps == fv, false, [this, fv] { draft_prefs_.fps = fv; mark_dirty(); });
-    x += 82;
-  }
-  x = px + 370;
-  std::pair<std::string, std::string> opt_vals[] = {{"detail", "清晰优先"}, {"balanced", "均衡"}, {"motion", "流畅优先"}};
-  for (const auto& [ov, ol] : opt_vals) {
-    draw_chip(D2D1::RectF(x, y, x + 98, y + 34), ol, draft_prefs_.optimization == ov, false, [this, ov] { draft_prefs_.optimization = ov; mark_dirty(); });
-    x += 106;
-  }
-  y += 48;
-
-  renderer_.draw_text("最大视频码率", D2D1::RectF(px, y, pr, y + 20), t.ink, 12.5f, DWRITE_FONT_WEIGHT_BOLD);
-  y += 24;
-  int auto_br = std::min(draft_prefs_.auto_bitrate(), is_zego ? kZegoMaxBitrate : 16000);
-  draw_chip(D2D1::RectF(px, y, px + 96, y + 34), "自动 " + std::to_string(auto_br / 1000) + "M", draft_prefs_.bitrate_mode == "auto", false, [this, auto_br] { draft_prefs_.bitrate_mode = "auto"; draft_prefs_.bitrate = auto_br; mark_dirty(); });
-  x = px + 104;
-  int brs[] = {2000, 3000, 5000, 8000, 10000, 12000, 16000};
-  for (int br : brs) {
-    if (is_zego && br > kZegoMaxBitrate) continue;
-    draw_chip(D2D1::RectF(x, y, x + 64, y + 34), std::to_string(br / 1000) + "M", draft_prefs_.bitrate_mode == "manual" && draft_prefs_.bitrate == br, false, [this, br] { draft_prefs_.bitrate_mode = "manual"; draft_prefs_.bitrate = br; mark_dirty(); });
-    x += 70;
-  }
-  y += 50;
-
-  draw_switch(D2D1::RectF(px, y, px + 340, y + 32), "默认共享所选来源音频", Icon::Speaker, draft_prefs_.audio, [this] { draft_prefs_.audio = !draft_prefs_.audio; mark_dirty(); });
-  draw_switch(D2D1::RectF(px + 370, y, pr, y + 32), "默认过滤语音软件声音", Icon::HeadphonesOff, draft_prefs_.filter_voice, [this] { draft_prefs_.filter_voice = !draft_prefs_.filter_voice; mark_dirty(); });
-  y += 42;
-
-  renderer_.draw_text("观看音量 " + std::to_string(draft_prefs_.volume) + "%", D2D1::RectF(px, y, px + 130, y + 28), t.ink, 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-  draw_slider(D2D1::RectF(px + 136, y + 4, px + 340, y + 24), draft_prefs_.volume, 0, 100, [this](int v) {
-    draft_prefs_.volume = v;
-    volc_.set_playback_volume(draft_prefs_.muted ? 0 : v);
+  // Centered segmented control (.lr-toggle.lr-sharing-tabs): 画面 | 声音
+  float tabs_w = 248.0f;
+  D2D1_RECT_F tabs_r{(card.left + card.right - tabs_w) * 0.5f, y, (card.left + card.right + tabs_w) * 0.5f, y + 48.0f};
+  draw_segmented_tabs(tabs_r, "画面", Icon::Tv, "声音", Icon::Speaker, settings_tab_, [this](int idx) {
+    settings_tab_ = idx;
+    modal_scroll_ = 0.0f;
+    target_modal_scroll_ = 0.0f;
     mark_dirty();
   });
-  draw_switch(D2D1::RectF(px + 370, y, pr, y + 28), "静音观看", Icon::SpeakerOff, draft_prefs_.muted, [this] { draft_prefs_.muted = !draft_prefs_.muted; volc_.set_playback_volume(draft_prefs_.muted ? 0 : config_.prefs.volume); mark_dirty(); });
+  y += 68.0f;
 
+  auto hit_ok = [&](const D2D1_RECT_F& r) {
+    return r.bottom > body_r.top && r.top < body_r.bottom;
+  };
+  auto clip_hit = [&](const D2D1_RECT_F& r) {
+    return D2D1::RectF(r.left, std::max(r.top, body_r.top), r.right, std::min(r.bottom, body_r.bottom));
+  };
+
+  if (settings_tab_ == 0) {
+    // 3 Preset tiles with exact QualityTileGlyph (matching QualityTileGlyph.tsx)
+    struct Preset { const char* name; const char* res; int fps; int br; const char* desc; int lines; bool hi; };
+    Preset presets[] = {{"轻量", "720", 30, 3000, "720p 30 帧", 2, false}, {"高清", "1080", 30, 5000, "1080p 30 帧", 3, false}, {"高帧率", "1080", 60, 16000, "1080p 60 帧", 3, true}};
+    float tw = (pr - px - 24) / 3.0f;
+    for (int i = 0; i < 3; ++i) {
+      D2D1_RECT_F tr{px + i * (tw + 12), y, px + i * (tw + 12) + tw, y + 100};
+      bool sel = draft_prefs_.bitrate_mode == "auto" && draft_prefs_.resolution == presets[i].res && draft_prefs_.fps == presets[i].fps;
+      bool thov = hit_ok(tr) && pt_in_rect(mouse_x_, mouse_y_, tr);
+      bool tprs = thov && mouse_down_;
+      float ht = spring(anim_key("tilh", static_cast<int64_t>(i), 0, presets[i].name), thov ? 1.0f : 0.0f, 340.0f, 22.0f);
+      float pt_v = tween(anim_key("tilp", static_cast<int64_t>(i), 0, presets[i].name), tprs ? 1.0f : 0.0f, 32.0f);
+      float st = tween(anim_key("tils", static_cast<int64_t>(i), 0, presets[i].name), sel ? 1.0f : 0.0f, 22.0f);
+      float dy_off = -2.0f * ht + 4.0f * pt_v;
+      D2D1_RECT_F dtr{tr.left, tr.top + dy_off, tr.right, tr.bottom + dy_off};
+      float sy = 3.0f * (1.0f - pt_v);
+      if (sy > 0.2f) renderer_.fill_round(D2D1::RectF(dtr.left, dtr.top + sy, dtr.right, dtr.bottom + sy), 16.0f, t.surface_shade);
+      D2D1_COLOR_F bg = mix(t.control_selected, mix(t.control_hover, t.paper, std::clamp(ht, 0.0f, 1.0f)), st);
+      D2D1_COLOR_F edge = mix(t.action, t.control_edge, st);
+      D2D1_COLOR_F fg = mix(t.control_selected_ink, t.ink, st);
+      renderer_.fill_round(dtr, 16.0f, bg);
+      renderer_.stroke_round(dtr, 16.0f, edge, 2.0f);
+      renderer_.draw_quality_tile_glyph((dtr.left + dtr.right) * 0.5f, dtr.top + 28, presets[i].lines, presets[i].hi, fg);
+      renderer_.draw_text(presets[i].name, D2D1::RectF(dtr.left, dtr.top + 52, dtr.right, dtr.top + 73), fg, 14.0f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Center);
+      renderer_.draw_text(presets[i].desc, D2D1::RectF(dtr.left, dtr.top + 73, dtr.right, dtr.top + 93), mix(fg, t.muted, st), 11.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center, true, true, true);
+      if (hit_ok(tr)) add_hit(clip_hit(tr), [this, p = presets[i]] { draft_prefs_.resolution = p.res; draft_prefs_.fps = p.fps; draft_prefs_.bitrate = p.br; draft_prefs_.bitrate_mode = "auto"; mark_dirty(); });
+    }
+    y += 116.0f;
+
+    // Collapsible <details className="lr-sharing-picture-details"> ("画面细调")
+    int auto_br = std::min(draft_prefs_.auto_bitrate(), is_zego ? kZegoMaxBitrate : 16000);
+    std::string res_lbl = draft_prefs_.resolution == "native" ? "原画" : (draft_prefs_.resolution + "p");
+    std::string br_lbl = draft_prefs_.bitrate_mode == "auto"
+                             ? ("自动 " + std::to_string(auto_br / 1000) + " Mbps")
+                             : (std::to_string(draft_prefs_.bitrate / 1000) + " Mbps");
+    std::string sum_str = res_lbl + "   " + std::to_string(draft_prefs_.fps) + " fps   " + br_lbl;
+
+    D2D1_RECT_F det_row{px, y, pr, y + 40.0f};
+    bool det_hov = hit_ok(det_row) && pt_in_rect(mouse_x_, mouse_y_, det_row);
+    float dh = tween(anim_key("deth", 0, 0), det_hov ? 1.0f : 0.0f, 18.0f);
+    if (dh > 0.01f) renderer_.fill_round(det_row, 12.0f, D2D1::ColorF(t.control_hover.r, t.control_hover.g, t.control_hover.b, dh));
+    D2D1_COLOR_F dfg = mix(t.ink, t.muted, dh);
+    renderer_.draw_icon(Icon::Sliders, det_row.left + 16.0f, (det_row.top + det_row.bottom) * 0.5f, 16.0f, dfg, 1.8f);
+    renderer_.draw_text("画面细调", D2D1::RectF(det_row.left + 30.0f, det_row.top, det_row.left + 140.0f, det_row.bottom), dfg, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    renderer_.draw_text(sum_str, D2D1::RectF(det_row.left + 140.0f, det_row.top, det_row.right - 34.0f, det_row.bottom), dfg, 11.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Right, true, true, true);
+    float chev_rad = tween(anim_key("chevr", 0, 0), settings_details_open_ ? 3.14159265f : 0.0f, 18.0f);
+    renderer_.draw_icon(Icon::ChevronDown, det_row.right - 16.0f, (det_row.top + det_row.bottom) * 0.5f, 16.0f, dfg, 1.8f, chev_rad);
+    if (hit_ok(det_row)) add_hit(clip_hit(det_row), [this] { settings_details_open_ = !settings_details_open_; mark_dirty(); });
+    y += 50.0f;
+
+    if (settings_details_open_) {
+      renderer_.draw_text("目标分辨率", D2D1::RectF(px, y, pr, y + 18), t.muted, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+      y += 24.0f;
+      std::vector<std::pair<std::string, std::string>> res_opts = {{"480", "480p"}, {"720", "720p"}, {"1080", "1080p"}};
+      if (!is_zego) { res_opts.push_back({"1440", "1440p"}); res_opts.push_back({"native", "原画"}); }
+      float x = px;
+      for (const auto& [val, lbl] : res_opts) {
+        D2D1_RECT_F cr{x, y, x + 84, y + 38};
+        draw_chip(cr, lbl, draft_prefs_.resolution == val, !hit_ok(cr), [this, val] { draft_prefs_.resolution = val; mark_dirty(); });
+        x += 92.0f;
+      }
+      y += 46.0f;
+      if (is_zego) {
+        renderer_.draw_text("即构共享画面最高为 1080P，码率最高为 10 Mbps。", D2D1::RectF(px, y, pr, y + 18), t.muted, 11.5f);
+        y += 24.0f;
+      }
+
+      // Two-column .lr-sharing-limits: 目标帧率 | 最大视频码率
+      float col_gap = 24.0f;
+      float col_w = (pr - px - col_gap) * 0.5f;
+      float rcol_x = px + col_w + col_gap;
+      renderer_.draw_text("目标帧率", D2D1::RectF(px, y, px + col_w, y + 18), t.muted, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+      renderer_.draw_text("最大视频码率", D2D1::RectF(rcol_x, y, pr, y + 18), t.muted, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+      y += 24.0f;
+
+      float lx = px;
+      for (int fv : {15, 24, 30, 60}) {
+        D2D1_RECT_F cr{lx, y, lx + 74, y + 38};
+        draw_chip(cr, std::to_string(fv) + " fps", draft_prefs_.fps == fv, !hit_ok(cr), [this, fv] { draft_prefs_.fps = fv; mark_dirty(); });
+        lx += 82.0f;
+      }
+
+      float rx0 = rcol_x, ry0 = y;
+      struct BrOpt { int val; std::string lbl; float w; };
+      std::vector<BrOpt> bropts;
+      bropts.push_back({0, "自动（推荐）", 116.0f});
+      for (int br : {1000, 2000, 3000, 5000, 8000, 10000, 12000, 16000}) {
+        if (is_zego && br > kZegoMaxBitrate) continue;
+        bropts.push_back({br, std::to_string(br / 1000) + " Mbps", br >= 10000 ? 74.0f : 68.0f});
+      }
+      for (const auto& o : bropts) {
+        if (rx0 + o.w > pr + 1.0f) {
+          rx0 = rcol_x;
+          ry0 += 44.0f;
+        }
+        D2D1_RECT_F cr{rx0, ry0, rx0 + o.w, ry0 + 38};
+        bool bsel = (o.val == 0) ? (draft_prefs_.bitrate_mode == "auto")
+                                 : (draft_prefs_.bitrate_mode == "manual" && draft_prefs_.bitrate == o.val);
+        draw_chip(cr, o.lbl, bsel, !hit_ok(cr), [this, v = o.val, auto_br] {
+          if (v == 0) { draft_prefs_.bitrate_mode = "auto"; draft_prefs_.bitrate = auto_br; }
+          else { draft_prefs_.bitrate_mode = "manual"; draft_prefs_.bitrate = v; }
+          mark_dirty();
+        });
+        rx0 += o.w + 8.0f;
+      }
+      y = std::max(y + 46.0f, ry0 + 48.0f);
+
+      renderer_.draw_text("弱网优化", D2D1::RectF(px, y, pr, y + 18), t.muted, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+      y += 24.0f;
+      x = px;
+      for (const auto& [ov, ol] : std::vector<std::pair<std::string, std::string>>{{"detail", "清晰优先"}, {"balanced", "均衡"}, {"motion", "流畅优先"}}) {
+        D2D1_RECT_F cr{x, y, x + 98, y + 38};
+        draw_chip(cr, ol, draft_prefs_.optimization == ov, !hit_ok(cr), [this, ov] { draft_prefs_.optimization = ov; mark_dirty(); });
+        x += 106.0f;
+      }
+      y += 50.0f;
+
+      renderer_.draw_text("观看画面适配", D2D1::RectF(px, y, pr, y + 18), t.muted, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+      y += 24.0f;
+      x = px;
+      for (const auto& [fv, fl] : std::vector<std::pair<std::string, std::string>>{{"contain", "完整显示"}, {"cover", "填满画面"}, {"fill", "拉伸铺满"}}) {
+        D2D1_RECT_F cr{x, y, x + 98, y + 38};
+        draw_chip(cr, fl, draft_prefs_.fit == fv, !hit_ok(cr), [this, fv] { draft_prefs_.fit = fv; config_.prefs.fit = fv; config_.save(); mark_dirty(); });
+        x += 106.0f;
+      }
+    }
+  } else {
+    // 声音 tab (exact SharingSettings.tsx + src/app.tsx line 365)
+    draw_switch_item(D2D1::RectF(px, y, px + 260, y + 36), "共享所选来源的音频", draft_prefs_.audio, [this] { draft_prefs_.audio = !draft_prefs_.audio; mark_dirty(); });
+    y += 42.0f;
+    renderer_.draw_text("桌面端在每次开始共享时选择共享哪个程序或屏幕的声音；这里只决定默认是否勾选音频。共享系统声音时可以过滤 Oopz、KOOK 等语音软件。",
+                        D2D1::RectF(px, y, pr, y + 40), t.muted, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, false);
+    y += 52.0f;
+
+    draw_switch_item(D2D1::RectF(px, y, px + 260, y + 36), "默认过滤语音软件的声音", draft_prefs_.filter_voice, [this] { draft_prefs_.filter_voice = !draft_prefs_.filter_voice; mark_dirty(); });
+    y += 50.0f;
+
+    draw_switch_item(D2D1::RectF(px, y, px + 260, y + 36), "允许选择本站标签页", draft_prefs_.include_self, [this] { draft_prefs_.include_self = !draft_prefs_.include_self; mark_dirty(); });
+    y += 52.0f;
+
+    renderer_.draw_text("观看音量", D2D1::RectF(px, y, pr, y + 18), t.muted, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    y += 24.0f;
+    renderer_.draw_icon(Icon::Speaker, px + 10.0f, y + 16.0f, 18.0f, t.ink);
+    draw_slider(D2D1::RectF(px + 30.0f, y + 2.0f, pr - 76.0f, y + 30.0f), draft_prefs_.volume, 0, 100, [this](int v) {
+      draft_prefs_.volume = v;
+      config_.prefs.volume = v;
+      volc_.set_playback_volume(draft_prefs_.muted ? 0 : v);
+      mark_dirty();
+    }, false);
+    renderer_.draw_text(std::to_string(draft_prefs_.volume) + "%", D2D1::RectF(pr - 66.0f, y, pr, y + 32.0f), t.ink, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Right, true, true, true);
+    y += 48.0f;
+
+    draw_switch_item(D2D1::RectF(px, y, px + 220, y + 36), "静音观看", draft_prefs_.muted, [this] {
+      draft_prefs_.muted = !draft_prefs_.muted;
+      config_.prefs.muted = draft_prefs_.muted;
+      volc_.set_playback_volume(draft_prefs_.muted ? 0 : draft_prefs_.volume);
+      mark_dirty();
+    });
+  }
+
+  if (max_modal_scroll_ > 0.5f) {
+    float track_h = body_h - 16.0f;
+    float thumb_h = std::max(28.0f, track_h * (body_h / content_h));
+    float thumb_y = body_r.top + 8.0f + (track_h - thumb_h) * (modal_scroll_ / max_modal_scroll_);
+    renderer_.fill_round(D2D1::RectF(body_r.right - 6.0f, thumb_y, body_r.right - 2.0f, thumb_y + thumb_h), 2.0f, D2D1::ColorF(t.muted.r, t.muted.g, t.muted.b, 0.45f));
+  }
+  renderer_.pop_clip();
+
+  // Footer
   renderer_.draw_line(px, card.bottom - 72, pr, card.bottom - 72, t.line, 1.0f);
-  draw_button(D2D1::RectF(px, card.bottom - 56, px + 114, card.bottom - 18), "恢复默认", Icon::Refresh, false, false, false, false, [this] { draft_prefs_ = Preferences{}; mark_dirty(); }, true);
-  renderer_.draw_text("共享参数在下次开始共享时生效。", D2D1::RectF(px + 120, card.bottom - 56, pr - 130, card.bottom - 18), t.muted, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
-  draw_button(D2D1::RectF(pr - 118, card.bottom - 56, pr, card.bottom - 18), "保存设置", Icon::Check, true, false, false, false, [this] {
+  draw_button(D2D1::RectF(px, card.bottom - 58, px + 114, card.bottom - 14), "恢复默认", Icon::Refresh, false, false, false, false, [this] {
+    draft_prefs_ = Preferences{};
+    config_.prefs.volume = draft_prefs_.volume;
+    config_.prefs.muted = draft_prefs_.muted;
+    config_.prefs.fit = draft_prefs_.fit;
+    volc_.set_playback_volume(config_.prefs.muted ? 0 : config_.prefs.volume);
+    config_.save();
+    mark_dirty();
+  }, true);
+  renderer_.draw_text("共享参数在下次开始共享时生效。", D2D1::RectF(px + 120, card.bottom - 58, pr - 124, card.bottom - 14), t.muted, 11.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
+  draw_button(D2D1::RectF(pr - 118, card.bottom - 58, pr, card.bottom - 14), "保存设置", Icon::Check, true, false, false, false, [this] {
     config_.prefs = draft_prefs_;
     config_.save();
     volc_.set_playback_volume(config_.prefs.muted ? 0 : config_.prefs.volume);
@@ -1815,13 +3218,13 @@ void AppUI::draw_modal_capture() {
   const Theme& t = theme();
   bool is_zego = (current_room_.provider == "zego");
   float W = renderer_.width(), H = renderer_.height();
-  float cw = std::min(1020.0f, W - 36.0f), ch = std::min(660.0f, H - 36.0f);
+  float cw = std::min(1040.0f, W - 28.0f), ch = std::min(680.0f, H - 28.0f);
   D2D1_RECT_F card{(W - cw) * 0.5f, (H - ch) * 0.5f, (W + cw) * 0.5f, (H + ch) * 0.5f};
   draw_modal_backdrop(card);
 
-  // Header
-  renderer_.draw_text("屏幕共享", D2D1::RectF(card.left + 24, card.top + 16, card.left + 140, card.top + 44), t.ink, 19.0f, DWRITE_FONT_WEIGHT_BOLD);
-  renderer_.draw_text("选择程序或屏幕，再开始共享（显卡硬编直通）", D2D1::RectF(card.left + 120, card.top + 18, card.right - 80, card.top + 44), t.muted, 11.5f);
+  // Header (.dsc-head)
+  renderer_.draw_text("屏幕共享", D2D1::RectF(card.left + 22, card.top + 16, card.left + 110, card.top + 46), t.ink, 19.0f, DWRITE_FONT_WEIGHT_BOLD);
+  renderer_.draw_text("选择程序或屏幕，再开始共享", D2D1::RectF(card.left + 112, card.top + 19, card.right - 70, card.top + 45), t.muted, 11.5f);
   draw_icon_btn(D2D1::RectF(card.right - 48, card.top + 14, card.right - 14, card.top + 48), Icon::Close, false, false, [this] { modal_ = Modal::None; mark_dirty(); });
 
   float body_top = card.top + 58.0f;
@@ -1829,25 +3232,33 @@ void AppUI::draw_modal_capture() {
   float side_w = 304.0f;
   D2D1_RECT_F main_r{card.left, body_top, card.right - side_w, card.bottom};
   D2D1_RECT_F side_r{card.right - side_w, body_top, card.right, card.bottom};
-  renderer_.fill_rect(side_r, t.wall);
+  // Clip right sidebar bottom-right corner to match the 24px modal card radius
+  renderer_.set_clip(D2D1::RectF(side_r.left, side_r.top, side_r.right - 1, side_r.bottom - 1));
+  renderer_.fill_round(D2D1::RectF(side_r.left - 24.0f, side_r.top - 24.0f, side_r.right, side_r.bottom), 24.0f, t.wall);
+  renderer_.fill_rect(D2D1::RectF(side_r.left, side_r.top, side_r.right, side_r.top + 24.0f), t.wall);
+  renderer_.pop_clip();
   renderer_.draw_line(side_r.left, side_r.top, side_r.left, side_r.bottom, t.line, 1.0f);
 
-  // Toolbar tabs
+  // Toolbar tabs (.dsc-toolbar + .dsc-tabs)
   int win_cnt = 0, scr_cnt = 0;
   for (const auto& s : sources_.sources) { if (s.kind == "window") win_cnt++; else scr_cnt++; }
   auto draw_tab = [&](float x, const std::string& id, const std::string& label, int cnt) {
     bool act = (picker_tab_ == id);
-    std::string full = label + "  " + std::to_string(cnt);
-    D2D1_RECT_F tr{x, body_top + 10, x + 76, body_top + 46};
-    renderer_.draw_text(full, tr, act ? t.ink : t.muted, 13.0f, act ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL);
-    if (act) renderer_.fill_round(D2D1::RectF(tr.left, tr.bottom - 3, tr.right - 10, tr.bottom), 1.5f, t.action);
-    add_hit(tr, [this, id] { picker_tab_ = id; mark_dirty(); });
+    float lw = renderer_.measure_text_width(label, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    std::string cnt_s = std::to_string(cnt);
+    float cw_t = renderer_.measure_text_width(cnt_s, 11.0f);
+    float tw = lw + 6.0f + cw_t + 6.0f;
+    D2D1_RECT_F tr{x, body_top + 10, x + tw, body_top + 44};
+    renderer_.draw_text(label, D2D1::RectF(tr.left, tr.top, tr.left + lw + 4, tr.bottom), act ? t.ink : t.muted, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    renderer_.draw_text(cnt_s, D2D1::RectF(tr.left + lw + 6, tr.top + 1, tr.right, tr.bottom), t.muted, 11.0f);
+    if (act) renderer_.fill_round(D2D1::RectF(tr.left, tr.bottom - 2, tr.right - 2, tr.bottom), 1.0f, t.action);
+    add_hit(tr, [this, id] { picker_tab_ = id; picker_scroll_ = 0.0f; target_picker_scroll_ = 0.0f; picker_filter_dropdown_open_ = false; mark_dirty(); });
   };
   draw_tab(main_r.left + 22, "window", "程序", win_cnt);
-  draw_tab(main_r.left + 110, "screen", "屏幕", scr_cnt);
-  draw_button(D2D1::RectF(main_r.right - 92, body_top + 12, main_r.right - 18, body_top + 42), "刷新", Icon::Refresh, false, false, true, sources_loading_, [this] { refresh_sources(); }, true);
+  draw_tab(main_r.left + 94, "screen", "屏幕", scr_cnt);
+  draw_button(D2D1::RectF(main_r.right - 92, body_top + 10, main_r.right - 18, body_top + 42), "刷新", Icon::Refresh, false, false, true, sources_loading_, [this] { refresh_sources(); }, true);
 
-  // Source grid
+  // Source grid (.dsc-grid)
   D2D1_RECT_F grid_r{main_r.left + 18, body_top + 52, main_r.right - 14, main_r.bottom - 14};
   renderer_.set_clip(grid_r);
   std::vector<const DesktopSource*> items;
@@ -1856,116 +3267,162 @@ void AppUI::draw_modal_capture() {
   for (const auto* s : items) if (s->id == picker_selected_id_) selected_src = s;
 
   if (items.empty()) {
-    renderer_.draw_text(sources_loading_ ? "正在读取可共享的程序和屏幕…" : "没有检测到可共享来源。", grid_r, t.muted, 13.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
+    max_picker_scroll_ = 0.0f;
+    picker_scroll_ = 0.0f;
+    renderer_.draw_text(sources_loading_ ? "正在读取可共享的程序和屏幕…" : (picker_tab_ == "window" ? "没有可共享的程序" : "没有检测到屏幕"), grid_r, t.muted, 13.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
   } else {
     float gap = 16.0f;
     int cols = std::max(2, static_cast<int>((grid_r.right - grid_r.left + gap) / 206.0f));
-    float cell_w = (grid_r.right - grid_r.left - gap * (cols - 1)) / cols;
+    float cell_w = (grid_r.right - grid_r.left - gap * (cols - 1) - 8.0f) / cols;
     float thumb_h = cell_w * 9.0f / 16.0f;
+    float row_step = thumb_h + 44.0f;
+    int rows_cnt = static_cast<int>((items.size() + cols - 1) / cols);
+    float total_h = rows_cnt * row_step;
+    float grid_h = grid_r.bottom - grid_r.top;
+    max_picker_scroll_ = std::max(0.0f, total_h - grid_h);
+    picker_scroll_ = std::clamp(picker_scroll_, 0.0f, max_picker_scroll_);
+
     for (size_t i = 0; i < items.size(); ++i) {
       int r = static_cast<int>(i) / cols;
       int c = static_cast<int>(i) % cols;
       float x = grid_r.left + c * (cell_w + gap);
-      float y = grid_r.top + r * (thumb_h + 44.0f) - picker_scroll_;
-      D2D1_RECT_F thumb{x, y, x + cell_w, y + thumb_h};
+      float y = grid_r.top + r * row_step - picker_scroll_;
       D2D1_RECT_F hit_card{x, y, x + cell_w, y + thumb_h + 28};
       if (hit_card.bottom < grid_r.top || hit_card.top > grid_r.bottom) continue;
 
       const DesktopSource& s = *items[i];
       bool sel = (s.id == picker_selected_id_);
-      renderer_.fill_round(thumb, 12.0f, t.stage);
+      bool hov = hit_card.bottom > grid_r.top && hit_card.top < grid_r.bottom && pt_in_rect(mouse_x_, mouse_y_, hit_card);
+      float ht = tween(anim_key("dsch", static_cast<int64_t>(i), 0, s.id), hov ? 1.0f : 0.0f, 18.0f);
+      float ty_off = -1.5f * ht;
+      D2D1_RECT_F thumb{x, y + ty_off, x + cell_w, y + thumb_h + ty_off};
+
       if (!s.thumb_bgra.empty()) {
+        renderer_.fill_round(thumb, 13.0f, hex(0x0C1320));
         if (auto* bmp = renderer_.get_bitmap("th:" + s.id, s.thumb_bgra.data(), s.thumb_w, s.thumb_h)) {
           renderer_.d2d()->DrawBitmap(bmp, thumb, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         }
       } else {
-        renderer_.draw_icon(s.kind == "screen" ? Icon::Display : Icon::Window, (thumb.left + thumb.right) * 0.5f, (thumb.top + thumb.bottom) * 0.5f, 30, hex(0x91A6C4));
+        renderer_.fill_diagonal_gradient(thumb, hex(0x131C2C), hex(0x0B111B), 13.0f);
+        renderer_.draw_icon(s.kind == "screen" ? Icon::Display : Icon::Window, (thumb.left + thumb.right) * 0.5f, (thumb.top + thumb.bottom) * 0.5f, 28, hex(0x91A6C4));
       }
-      renderer_.stroke_round(thumb, 12.0f, sel ? t.action : t.line, sel ? 2.6f : 1.0f);
+      D2D1_COLOR_F edge = sel ? t.action : mix(t.action, t.line, ht);
+      renderer_.stroke_round(thumb, 13.0f, edge, sel ? 2.5f : 1.0f);
 
-      float nx = x + 4;
+      // Exact .dsc-name centered row: [16x16 icon] + truncated title + optional [已最小化] pill
+      std::string display_title = (s.kind == "screen") ? ("屏幕 " + std::to_string(s.screen_index >= 0 ? s.screen_index + 1 : 1)) : s.name;
+      float icon_w = s.icon_bgra.empty() ? 0.0f : 22.0f;
+      float min_w = s.minimized ? 54.0f : 0.0f;
+      float max_tw = std::max(40.0f, cell_w - 8.0f - icon_w - min_w);
+      float tw = std::min(max_tw, renderer_.measure_text_width(display_title, 12.0f));
+      float row_w = icon_w + tw + min_w;
+      float nx = x + (cell_w - row_w) * 0.5f;
+      float ny = thumb.bottom + 4.0f;
       if (!s.icon_bgra.empty()) {
         if (auto* ib = renderer_.get_bitmap("ic:" + s.id, s.icon_bgra.data(), s.icon_w, s.icon_h)) {
-          renderer_.d2d()->DrawBitmap(ib, D2D1::RectF(nx, thumb.bottom + 7, nx + 16, thumb.bottom + 23));
-          nx += 22;
+          renderer_.d2d()->DrawBitmap(ib, D2D1::RectF(nx, ny + 3, nx + 16, ny + 19));
+          nx += 22.0f;
         }
       }
-      renderer_.draw_text(s.name, D2D1::RectF(nx, thumb.bottom + 4, x + cell_w - (s.minimized ? 52 : 4), thumb.bottom + 26), t.ink, 12.0f);
+      renderer_.draw_text(display_title, D2D1::RectF(nx, ny, nx + tw + 2.0f, ny + 22), t.ink, 12.0f);
       if (s.minimized) {
-        D2D1_RECT_F badge{x + cell_w - 50, thumb.bottom + 7, x + cell_w - 2, thumb.bottom + 23};
-        renderer_.fill_round(badge, 8.0f, hex(0x2FA66A, 0.16f));
+        D2D1_RECT_F badge{nx + tw + 5.0f, ny + 3, nx + tw + 53.0f, ny + 19};
+        renderer_.fill_round(badge, 8.0f, hex(0x2FA66A, 0.14f));
         renderer_.draw_text("已最小化", badge, t.live, 9.5f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Center);
       }
-      add_hit(hit_card, [this, id = s.id] { picker_selected_id_ = id; mark_dirty(); });
+      D2D1_RECT_F clamped_hit{hit_card.left, std::max(hit_card.top, grid_r.top), hit_card.right, std::min(hit_card.bottom, grid_r.bottom)};
+      if (clamped_hit.bottom > clamped_hit.top) {
+        add_hit(clamped_hit, [this, id = s.id] { picker_selected_id_ = id; mark_dirty(); });
+      }
+    }
+    if (max_picker_scroll_ > 0.5f) {
+      float thumb_h_bar = std::max(28.0f, grid_h * (grid_h / total_h));
+      float thumb_y = grid_r.top + (grid_h - thumb_h_bar) * (picker_scroll_ / max_picker_scroll_);
+      renderer_.fill_round(D2D1::RectF(grid_r.right - 4.0f, thumb_y, grid_r.right, thumb_y + thumb_h_bar), 2.0f, D2D1::ColorF(t.muted.r, t.muted.g, t.muted.b, 0.45f));
     }
   }
   renderer_.pop_clip();
 
-  // Right sidebar
+  // Right sidebar (.dsc-side)
   float sx = side_r.left + 20, sr = side_r.right - 20, sy = side_r.top + 18;
-  renderer_.draw_text("分辨率", D2D1::RectF(sx, sy, sr, sy + 20), t.ink, 12.5f, DWRITE_FONT_WEIGHT_BOLD);
-  sy += 26;
+  renderer_.draw_text("分辨率", D2D1::RectF(sx, sy, sr, sy + 18), t.ink, 12.0f, DWRITE_FONT_WEIGHT_BOLD);
+  sy += 24;
   std::vector<std::pair<std::string, std::string>> res_opts = {{"720", "720p"}, {"1080", "1080p"}};
   if (!is_zego) { res_opts.push_back({"1440", "1440p"}); res_opts.push_back({"native", "原画"}); }
   float cx = sx;
   for (const auto& [val, lbl] : res_opts) {
-    draw_chip(D2D1::RectF(cx, sy, cx + 60, sy + 34), lbl, picker_res_ == val, false, [this, val] { picker_res_ = val; mark_dirty(); });
+    draw_dsc_chip(D2D1::RectF(cx, sy, cx + 60, sy + 36), lbl, picker_res_ == val, false, [this, val] { picker_res_ = val; mark_dirty(); });
     cx += 67;
   }
-  sy += 48;
+  sy += 44;
+  if (is_zego) {
+    D2D1_RECT_F zn{sx, sy, sr, sy + 34};
+    renderer_.fill_round(zn, 10.0f, t.wall2);
+    renderer_.draw_text("即构共享画面最高为 1080P，已隐藏 1440P 和原画。", D2D1::RectF(zn.left + 10, zn.top + 6, zn.right - 10, zn.bottom - 6), t.muted, 11.0f);
+    sy += 42;
+  } else {
+    sy += 8;
+  }
 
-  renderer_.draw_text("帧率", D2D1::RectF(sx, sy, sr, sy + 20), t.ink, 12.5f, DWRITE_FONT_WEIGHT_BOLD);
-  sy += 26;
+  renderer_.draw_text("帧率", D2D1::RectF(sx, sy, sr, sy + 18), t.ink, 12.0f, DWRITE_FONT_WEIGHT_BOLD);
+  sy += 24;
   cx = sx;
   for (int fv : {15, 24, 30, 60}) {
-    draw_chip(D2D1::RectF(cx, sy, cx + 60, sy + 34), std::to_string(fv), picker_fps_ == fv, false, [this, fv] { picker_fps_ = fv; mark_dirty(); });
+    draw_dsc_chip(D2D1::RectF(cx, sy, cx + 61, sy + 36), std::to_string(fv) + " fps", picker_fps_ == fv, false, [this, fv] { picker_fps_ = fv; mark_dirty(); });
     cx += 67;
   }
   sy += 50;
 
-  renderer_.draw_text("音频（进程内 WASAPI 直采）", D2D1::RectF(sx, sy, sr, sy + 20), t.ink, 12.5f, DWRITE_FONT_WEIGHT_BOLD);
-  sy += 26;
+  float filter_dropdown_y = 0.0f;
+  renderer_.draw_text("音频", D2D1::RectF(sx, sy, sr, sy + 18), t.ink, 12.0f, DWRITE_FONT_WEIGHT_BOLD);
+  sy += 24;
   if (picker_tab_ == "window") {
-    draw_switch(D2D1::RectF(sx, sy, sr, sy + 30), "共享该程序的声音", Icon::Speaker, picker_audio_, [this] { picker_audio_ = !picker_audio_; mark_dirty(); });
-    sy += 36;
-    renderer_.draw_text("仅采集所选程序及其子进程的声音。", D2D1::RectF(sx, sy, sr, sy + 34), t.muted, 11.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, false);
+    bool app_ok = (selected_src == nullptr || selected_src->pid > 0);
+    draw_checkbox(D2D1::RectF(sx, sy, sr, sy + 24), "共享该程序的声音", picker_audio_ && app_ok, !app_ok, [this] { picker_audio_ = !picker_audio_; mark_dirty(); });
+    sy += 30;
+    D2D1_RECT_F an{sx, sy, sr, sy + 56};
+    renderer_.fill_round(an, 10.0f, t.wall2);
+    renderer_.draw_text("只采集所选程序及其子进程的声音；部分程序把声音放在独立进程里时可能采集不到。",
+                        D2D1::RectF(an.left + 11, an.top + 8, an.right - 11, an.bottom - 8), t.muted, 11.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, false);
   } else {
-    draw_switch(D2D1::RectF(sx, sy, sr, sy + 30), "共享系统声音", Icon::Speaker, picker_audio_, [this] { picker_audio_ = !picker_audio_; mark_dirty(); });
-    sy += 34;
+    draw_checkbox(D2D1::RectF(sx, sy, sr, sy + 24), "共享系统声音", picker_audio_, false, [this] { picker_audio_ = !picker_audio_; mark_dirty(); });
+    sy += 30;
     if (picker_audio_) {
-      draw_switch(D2D1::RectF(sx, sy, sr, sy + 30), "过滤语音软件的声音", Icon::HeadphonesOff, picker_filter_voice_, [this] { picker_filter_voice_ = !picker_filter_voice_; mark_dirty(); });
-      sy += 36;
-      if (picker_filter_voice_) {
+      bool filt_ready = !sources_.apps.empty();
+      draw_checkbox(D2D1::RectF(sx, sy, sr, sy + 24), "过滤语音软件的声音", picker_filter_voice_ && filt_ready, !filt_ready, [this] { picker_filter_voice_ = !picker_filter_voice_; mark_dirty(); });
+      sy += 30;
+      if (picker_filter_voice_ && filt_ready) {
         std::string cur_app = "选择要过滤的程序";
         for (const auto& a : sources_.apps) if (a.pid == picker_filter_pid_) { cur_app = a.title.empty() ? a.name : a.title; break; }
-        D2D1_RECT_F sel_box{sx, sy, sr, sy + 36};
+        D2D1_RECT_F sel_box{sx, sy, sr, sy + 38};
         renderer_.fill_round(sel_box, 10.0f, t.paper);
-        renderer_.stroke_round(sel_box, 10.0f, t.control_edge, 1.0f);
-        renderer_.draw_text(cur_app, D2D1::RectF(sel_box.left + 12, sel_box.top, sel_box.right - 28, sel_box.bottom), t.ink, 12.0f);
+        renderer_.stroke_round(sel_box, 10.0f, picker_filter_dropdown_open_ ? t.action : t.control_edge, 1.0f);
+        renderer_.draw_text(cur_app, D2D1::RectF(sel_box.left + 10, sel_box.top, sel_box.right - 28, sel_box.bottom), t.ink, 12.0f);
+        renderer_.draw_icon(Icon::ChevronDown, sel_box.right - 14, (sel_box.top + sel_box.bottom) * 0.5f, 14.0f, t.muted, 1.6f, picker_filter_dropdown_open_ ? 3.14159265f : 0.0f);
+        filter_dropdown_y = sel_box.bottom + 4.0f;
         add_hit(sel_box, [this] { picker_filter_dropdown_open_ = !picker_filter_dropdown_open_; mark_dirty(); });
-        if (picker_filter_dropdown_open_) {
-          float dy = sel_box.bottom + 4;
-          int shown = 0;
-          for (const auto& a : sources_.apps) {
-            if (shown++ >= 6) break;
-            D2D1_RECT_F opt{sx, dy, sr, dy + 32};
-            renderer_.fill_round(opt, 8.0f, a.pid == picker_filter_pid_ ? t.control_selected : t.paper);
-            renderer_.stroke_round(opt, 8.0f, t.line, 1.0f);
-            renderer_.draw_text((a.voice ? "[语音] " : "") + (a.title.empty() ? a.name : a.title), D2D1::RectF(opt.left + 10, opt.top, opt.right - 8, opt.bottom), t.ink, 11.5f);
-            add_hit(opt, [this, pid = a.pid] { picker_filter_pid_ = pid; picker_filter_dropdown_open_ = false; mark_dirty(); });
-            dy += 34;
-          }
-        }
+        sy += 46;
       }
     }
+    D2D1_RECT_F sn{sx, sy, sr, sy + 58};
+    renderer_.fill_round(sn, 10.0f, t.wall2);
+    renderer_.draw_text(picker_audio_ && picker_filter_voice_
+                            ? "开启后会自动过滤所选语音软件的声音，避免小伙伴听到回声。一次过滤一个程序；语音软件重启后请重新开始共享。"
+                            : "共享整个系统的声音。开启过滤可避免 Oopz、KOOK 等语音软件的声音被再次传出去。",
+                        D2D1::RectF(sn.left + 11, sn.top + 8, sn.right - 11, sn.bottom - 8), t.muted, 11.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, false);
   }
 
-  // Bottom start button
+  // Bottom selected source shaded box (.dsc-note) + primary Start Share button
   if (selected_src) {
-    renderer_.draw_text("已选择：" + selected_src->name, D2D1::RectF(sx, side_r.bottom - 94, sr, side_r.bottom - 68), t.muted, 11.5f);
+    std::string sel_title = (selected_src->kind == "screen")
+                                ? ("屏幕 " + std::to_string(selected_src->screen_index >= 0 ? selected_src->screen_index + 1 : 1))
+                                : (selected_src->name + (selected_src->pid > 0 ? " · PID " + std::to_string(selected_src->pid) : ""));
+    D2D1_RECT_F sb{sx, side_r.bottom - 108, sr, side_r.bottom - 72};
+    renderer_.fill_round(sb, 10.0f, t.wall2);
+    renderer_.draw_text("已选择：" + sel_title, D2D1::RectF(sb.left + 11, sb.top, sb.right - 11, sb.bottom), t.muted, 11.0f);
   }
   std::string selected_id = selected_src ? selected_src->id : "";
-  draw_button(D2D1::RectF(sx, side_r.bottom - 60, sr, side_r.bottom - 18), "开始共享", Icon::Share, true, false, false, selected_id.empty(), [this, selected_id] {
+  draw_button(D2D1::RectF(sx, side_r.bottom - 62, sr, side_r.bottom - 18), "开始共享", Icon::Share, true, false, false, selected_id.empty(), [this, selected_id] {
     if (selected_id.empty()) return;
     const DesktopSource* src = nullptr;
     for (const auto& s : sources_.sources) {
@@ -1988,19 +3445,61 @@ void AppUI::draw_modal_capture() {
       }
     }
     start_share(sel);
-  });
+  }, true);
+
+  // Render grouped optgroup dropdown overlay ABOVE start button so it is never obscured
+  if (picker_tab_ == "screen" && picker_audio_ && picker_filter_voice_ && picker_filter_dropdown_open_ && filter_dropdown_y > 0.0f && !sources_.apps.empty()) {
+    std::vector<const DesktopAppInfo*> v_apps, o_apps;
+    for (const auto& a : sources_.apps) {
+      if (a.voice) v_apps.push_back(&a);
+      else o_apps.push_back(&a);
+    }
+    int rows = (v_apps.empty() ? 0 : 1 + static_cast<int>(v_apps.size())) + (o_apps.empty() ? 0 : 1 + static_cast<int>(o_apps.size()));
+    int shown_rows = std::min(8, rows);
+    float menu_h = shown_rows * 30.0f + 8.0f;
+    D2D1_RECT_F menu{sx, filter_dropdown_y, sr, filter_dropdown_y + menu_h};
+    renderer_.draw_shadow_round(menu, 10.0f, 0.22f);
+    renderer_.fill_round(menu, 10.0f, t.paper);
+    renderer_.stroke_round(menu, 10.0f, t.control_edge, 1.5f);
+    float iy = menu.top + 4.0f;
+    auto emit_group = [&](const std::string& gname, const std::vector<const DesktopAppInfo*>& list) {
+      if (list.empty() || iy + 28.0f > menu.bottom) return;
+      renderer_.draw_text(gname, D2D1::RectF(menu.left + 12, iy, menu.right - 8, iy + 24), t.muted, 10.5f, DWRITE_FONT_WEIGHT_BOLD);
+      iy += 24.0f;
+      for (const auto* a : list) {
+        if (iy + 28.0f > menu.bottom) break;
+        D2D1_RECT_F opt{menu.left + 4, iy, menu.right - 4, iy + 28};
+        bool sel_a = (a->pid == picker_filter_pid_);
+        if (sel_a) renderer_.fill_round(opt, 7.0f, t.dark ? mix(t.paper, hex(0x82B1FF), 0.80f) : t.control_selected);
+        std::string albl = (a->title.empty() ? a->name : a->title) + (sel_a ? "" : " · " + std::to_string(a->pid));
+        renderer_.draw_text(albl, D2D1::RectF(opt.left + 12, opt.top, opt.right - 8, opt.bottom), sel_a ? t.control_selected_ink : t.ink, 11.5f);
+        add_hit(opt, [this, pid = a->pid] { picker_filter_pid_ = pid; picker_filter_dropdown_open_ = false; mark_dirty(); });
+        iy += 30.0f;
+      }
+    };
+    emit_group("语音软件", v_apps);
+    emit_group("其他程序", o_apps);
+  }
 }
 
 void AppUI::draw_modal_connection() {
   const Theme& t = theme();
   float W = renderer_.width(), H = renderer_.height();
-  float cw = std::min(820.0f, W - 40.0f), ch = 430.0f;
+  float cw = std::min(820.0f, W - 40.0f), ch = 460.0f;
   D2D1_RECT_F card{(W - cw) * 0.5f, (H - ch) * 0.5f, (W + cw) * 0.5f, (H + ch) * 0.5f};
   draw_modal_backdrop(card);
 
   float px = card.left + 26, pr = card.right - 26;
   renderer_.draw_text("连接详情与硬件编码诊断", D2D1::RectF(px, card.top + 20, pr - 40, card.top + 52), t.ink, 20.0f, DWRITE_FONT_WEIGHT_BOLD);
   draw_icon_btn(D2D1::RectF(pr - 34, card.top + 20, pr, card.top + 54), Icon::Close, false, false, [this] { modal_ = Modal::None; mark_dirty(); });
+
+  // .sw-connection-head row
+  renderer_.draw_icon(Icon::Tv, px + 8, card.top + 68, 15, t.muted);
+  renderer_.draw_text(util::to_upper(current_room_.id), D2D1::RectF(px + 24, card.top + 56, px + 200, card.top + 80), t.muted, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, true, true, true);
+  std::string state_lbl = rtc_connected_ ? "媒体已连接" : rtc_connecting_ ? "正在连接…" : "媒体未连接";
+  float sw = renderer_.measure_text_width(state_lbl, 12.0f);
+  renderer_.draw_circle(pr - sw - 12, card.top + 68, 3.8f, rtc_connected_ ? t.live : rtc_connecting_ ? t.busy : t.idle);
+  renderer_.draw_text(state_lbl, D2D1::RectF(pr - sw - 4, card.top + 56, pr, card.top + 80), t.muted, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Right);
 
   LocalVideoStats ls;
   RemoteVideoStats rs;
@@ -2011,115 +3510,248 @@ void AppUI::draw_modal_connection() {
   }
 
   float gap = 14.0f, col_w = (pr - px - gap * 2) / 3.0f;
-  float cy = card.top + 74, ch_card = 266.0f;
+  float cy = card.top + 92, ch_card = 278.0f;
   auto kv = [&](float x, float w, float y, const std::string& k, const std::string& v) {
-    renderer_.draw_text(k, D2D1::RectF(x + 14, y, x + w * 0.52f, y + 24), t.muted, 12.0f);
-    renderer_.draw_text(v, D2D1::RectF(x + w * 0.44f, y, x + w - 14, y + 24), t.ink, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, TextAlign::Right);
+    renderer_.draw_text(k, D2D1::RectF(x + 14, y, x + w * 0.50f, y + 24), t.muted, 12.0f);
+    renderer_.draw_text(v, D2D1::RectF(x + w * 0.42f, y, x + w - 14, y + 24), t.ink, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, TextAlign::Right);
   };
 
   // Card 1: Local encode
   D2D1_RECT_F c1{px, cy, px + col_w, cy + ch_card};
   renderer_.fill_round(c1, 16.0f, t.wall); renderer_.stroke_round(c1, 16.0f, t.line, 1.0f);
-  renderer_.draw_text("本机采集与编码", D2D1::RectF(c1.left + 14, c1.top + 14, c1.right - 14, c1.top + 38), t.ink, 13.5f, DWRITE_FONT_WEIGHT_BOLD);
-  kv(c1.left, col_w, c1.top + 48, "分辨率", ls.width > 0 ? std::to_string(ls.width) + "×" + std::to_string(ls.height) : "—");
-  kv(c1.left, col_w, c1.top + 76, "采集 / 发送", util::format_fps(ls.capture_fps) + " / " + util::format_fps(ls.send_fps));
-  kv(c1.left, col_w, c1.top + 104, "编码器输出", util::format_fps(ls.encoder_fps));
-  kv(c1.left, col_w, c1.top + 132, "编码格式", codec_label(ls.codec_type));
-  kv(c1.left, col_w, c1.top + 160, "编码耗时", ls.encode_time_ms > 0 ? std::to_string(ls.encode_time_ms) + " ms" : "—");
-  kv(c1.left, col_w, c1.top + 188, "发送码率", util::format_bitrate(ls.send_bitrate));
-  renderer_.draw_text(volc_.encoder_path(), D2D1::RectF(c1.left + 14, c1.top + 220, c1.right - 14, c1.top + 256), ls.d3d11_zero_copy ? t.live : t.muted, 11.0f, DWRITE_FONT_WEIGHT_MEDIUM, TextAlign::Left, false);
+  renderer_.draw_icon(Icon::Display, c1.left + 22, c1.top + 26, 15, t.muted);
+  renderer_.draw_text("本机采集与编码", D2D1::RectF(c1.left + 36, c1.top + 14, c1.right - 14, c1.top + 38), t.ink, 13.5f, DWRITE_FONT_WEIGHT_BOLD);
+  kv(c1.left, col_w, c1.top + 50, "分辨率", ls.width > 0 ? std::to_string(ls.width) + "×" + std::to_string(ls.height) : "—");
+  kv(c1.left, col_w, c1.top + 78, "采集 / 发送", util::format_fps(ls.capture_fps) + " / " + util::format_fps(ls.send_fps));
+  kv(c1.left, col_w, c1.top + 106, "编码器输出", util::format_fps(ls.encoder_fps));
+  kv(c1.left, col_w, c1.top + 134, "编码格式", codec_label(ls.codec_type));
+  kv(c1.left, col_w, c1.top + 162, "编码耗时", ls.encode_time_ms > 0 ? std::to_string(ls.encode_time_ms) + " ms" : "—");
+  kv(c1.left, col_w, c1.top + 190, "发送码率", util::format_bitrate(ls.send_bitrate));
+  std::string path_lbl = !sharing_ && ls.width == 0 ? "当前没有共享画面。" : (ls.d3d11_zero_copy ? "D3D11 显存直通（硬编）" : volc_.encoder_path());
+  renderer_.draw_text(path_lbl, D2D1::RectF(c1.left + 14, c1.top + 228, c1.right - 14, c1.top + 264), ls.d3d11_zero_copy ? t.live : t.muted, 11.5f, DWRITE_FONT_WEIGHT_MEDIUM, TextAlign::Left, false);
 
   // Card 2: Remote watch
   D2D1_RECT_F c2{c1.right + gap, cy, c1.right + gap + col_w, cy + ch_card};
   renderer_.fill_round(c2, 16.0f, t.wall); renderer_.stroke_round(c2, 16.0f, t.line, 1.0f);
-  renderer_.draw_text("当前观看", D2D1::RectF(c2.left + 14, c2.top + 14, c2.right - 14, c2.top + 38), t.ink, 13.5f, DWRITE_FONT_WEIGHT_BOLD);
-  kv(c2.left, col_w, c2.top + 48, "分辨率", rs.width > 0 ? std::to_string(rs.width) + "×" + std::to_string(rs.height) : "—");
-  kv(c2.left, col_w, c2.top + 76, "解码帧率", util::format_fps(rs.decode_fps));
-  kv(c2.left, col_w, c2.top + 104, "渲染帧率", util::format_fps(rs.render_fps));
-  kv(c2.left, col_w, c2.top + 132, "接收码率", util::format_bitrate(rs.receive_bitrate));
-  kv(c2.left, col_w, c2.top + 160, "端到端延迟", rs.e2e_delay_ms > 0 ? std::to_string(rs.e2e_delay_ms) + " ms" : "—");
+  renderer_.draw_icon(Icon::Eye, c2.left + 22, c2.top + 26, 15, t.muted);
+  renderer_.draw_text("当前观看", D2D1::RectF(c2.left + 36, c2.top + 14, c2.right - 14, c2.top + 38), t.ink, 13.5f, DWRITE_FONT_WEIGHT_BOLD);
+  kv(c2.left, col_w, c2.top + 50, "分辨率", rs.width > 0 ? std::to_string(rs.width) + "×" + std::to_string(rs.height) : "—");
+  kv(c2.left, col_w, c2.top + 78, "解码帧率", util::format_fps(rs.decode_fps));
+  kv(c2.left, col_w, c2.top + 106, "渲染帧率", util::format_fps(rs.render_fps));
+  kv(c2.left, col_w, c2.top + 134, "接收码率", util::format_bitrate(rs.receive_bitrate));
+  kv(c2.left, col_w, c2.top + 162, "端到端延迟", rs.e2e_delay_ms > 0 ? std::to_string(rs.e2e_delay_ms) + " ms" : "—");
+  renderer_.draw_text(rs.width > 0 ? "远端实时统计正常。" : "当前没有观看远端画面。", D2D1::RectF(c2.left + 14, c2.top + 228, c2.right - 14, c2.top + 264), t.muted, 11.5f);
 
   // Card 3: System & Network
   D2D1_RECT_F c3{c2.right + gap, cy, pr, cy + ch_card};
   renderer_.fill_round(c3, 16.0f, t.wall); renderer_.stroke_round(c3, 16.0f, t.line, 1.0f);
-  renderer_.draw_text("资源占用与网络", D2D1::RectF(c3.left + 14, c3.top + 14, c3.right - 14, c3.top + 38), t.ink, 13.5f, DWRITE_FONT_WEIGHT_BOLD);
+  renderer_.draw_icon(Icon::Network, c3.left + 22, c3.top + 26, 15, t.muted);
+  renderer_.draw_text("资源占用与网络", D2D1::RectF(c3.left + 36, c3.top + 14, c3.right - 14, c3.top + 38), t.ink, 13.5f, DWRITE_FONT_WEIGHT_BOLD);
   char mb[32], cp[32];
   std::snprintf(mb, sizeof(mb), "%.1f MB", mem_mb_);
   std::snprintf(cp, sizeof(cp), "%.1f%%", cpu_pct_);
-  kv(c3.left, col_w, c3.top + 48, "内存工作集", mb);
-  kv(c3.left, col_w, c3.top + 76, "进程 CPU", cp);
-  kv(c3.left, col_w, c3.top + 104, "往返时延", ls.rtt_ms > 0 ? std::to_string(ls.rtt_ms) + " ms" : "—");
-  kv(c3.left, col_w, c3.top + 132, "服务商", provider_label(current_room_.provider));
-  kv(c3.left, col_w, c3.top + 160, "引擎架构", "C++ 原生零 WebView");
-  renderer_.draw_text(mem_mb_ < 130.0 ? "当前内存低于 130 MB 目标。" : "当前内存高于 130 MB。", D2D1::RectF(c3.left + 14, c3.top + 220, c3.right - 14, c3.top + 250), mem_mb_ < 130.0 ? t.live : t.warn, 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+  kv(c3.left, col_w, c3.top + 50, "内存工作集", mb);
+  kv(c3.left, col_w, c3.top + 78, "进程 CPU", cp);
+  kv(c3.left, col_w, c3.top + 106, "往返时延", ls.rtt_ms > 0 ? std::to_string(ls.rtt_ms) + " ms" : "—");
+  kv(c3.left, col_w, c3.top + 134, "服务商", provider_label(current_room_.provider));
 
+  renderer_.draw_text("连接统计每 2 秒刷新；远端统计在首次收到画面后约 1–3 秒内出现。", D2D1::RectF(px, card.bottom - 58, pr - 170, card.bottom - 20), t.muted, 11.5f);
   draw_button(D2D1::RectF(pr - 154, card.bottom - 60, pr, card.bottom - 20), "导出诊断 JSON", Icon::Download, true, false, false, false, [this] { export_diagnostics(); }, true);
 }
 
 void AppUI::draw_modal_members() {
   const Theme& t = theme();
   float W = renderer_.width(), H = renderer_.height();
-  float ch = std::min(480.0f, 110.0f + std::max(1.0f, static_cast<float>(participants_.size())) * 54.0f);
-  D2D1_RECT_F card{(W - 440) * 0.5f, (H - ch) * 0.5f, (W + 440) * 0.5f, (H + ch) * 0.5f};
+  float ch = std::min(480.0f, 114.0f + std::max(1.0f, static_cast<float>(participants_.size())) * 58.0f);
+  D2D1_RECT_F card{(W - 460) * 0.5f, (H - ch) * 0.5f, (W + 460) * 0.5f, (H + ch) * 0.5f};
   draw_modal_backdrop(card);
-  float px = card.left + 24, pr = card.right - 24, y = card.top + 20;
-  renderer_.draw_text("房间成员 · " + std::to_string(participants_.size()), D2D1::RectF(px, y, pr - 40, y + 32), t.ink, 19.0f, DWRITE_FONT_WEIGHT_BOLD);
-  draw_icon_btn(D2D1::RectF(pr - 34, y, pr, y + 34), Icon::Close, false, false, [this] { modal_ = Modal::None; mark_dirty(); });
-  y += 48;
+  float px = card.left + 26, pr = card.right - 26, y = card.top + 22;
+  renderer_.draw_text("房间成员 · " + std::to_string(participants_.size()), D2D1::RectF(px, y, pr - 44, y + 32), t.ink, 20.0f, DWRITE_FONT_WEIGHT_BOLD);
+  draw_icon_btn(D2D1::RectF(pr - 36, y, pr, y + 36), Icon::Close, false, false, [this] { modal_ = Modal::None; mark_dirty(); });
+  y += 50;
   for (const auto& p : participants_) {
-    D2D1_RECT_F row{px, y, pr, y + 46};
+    D2D1_RECT_F row{px, y, pr, y + 54};
     bool sel = (p.uid == selected_uid_);
-    renderer_.fill_round(row, 12.0f, sel ? t.control_selected : t.wall);
+    bool hov = pt_in_rect(mouse_x_, mouse_y_, row);
+    // Exact .sw-members .lr-viewer-overview-row styling: transparent rest, 7% ink hover, 14% ink selected
+    if (sel) {
+      renderer_.fill_round(row, 12.0f, D2D1::ColorF(t.ink.r, t.ink.g, t.ink.b, 0.14f));
+    } else if (hov) {
+      renderer_.fill_round(row, 12.0f, D2D1::ColorF(t.ink.r, t.ink.g, t.ink.b, 0.07f));
+    }
     float nw = 0;
-    draw_name_tag(row.left + 8, row.top + 6, p.name + (p.uid == my_uid_ ? "（你）" : ""), std::to_string(p.uid), nw);
-    renderer_.draw_text(std::string(p.sharing ? "正在共享" : "在线") + (p.is_owner ? " · 房主" : ""), D2D1::RectF(row.left + nw + 16, row.top, row.right - 12, row.bottom), p.sharing ? t.live : t.muted, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Right);
+    draw_name_tag(row.left + 12, row.top + 7, p.name + (p.uid == my_uid_ ? "（你）" : ""), std::to_string(p.uid), nw);
+    renderer_.draw_text(std::string(p.sharing ? "正在共享" : "在线") + (p.is_owner ? " · 房主" : ""), D2D1::RectF(row.left + nw + 18, row.top, row.right - 12, row.bottom), t.ink, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Right);
     add_hit(row, [this, uid = p.uid] { select_participant(uid); modal_ = Modal::None; mark_dirty(); });
-    y += 52;
+    y += 58;
   }
 }
 
 void AppUI::draw_modal_help() {
   const Theme& t = theme();
   float W = renderer_.width(), H = renderer_.height();
-  float ch = show_troubleshoot_ ? 500.0f : 390.0f;
-  D2D1_RECT_F card{(W - 500) * 0.5f, (H - ch) * 0.5f, (W + 500) * 0.5f, (H + ch) * 0.5f};
+  float cw = std::min(520.0f, W - 28.0f);
+  float natural_ch = show_troubleshoot_ ? 718.0f : 532.0f;
+  float ch = std::min(H - 28.0f, natural_ch);
+  D2D1_RECT_F card{(W - cw) * 0.5f, (H - ch) * 0.5f, (W + cw) * 0.5f, (H + ch) * 0.5f};
   draw_modal_backdrop(card);
+
   float px = card.left + 26, pr = card.right - 26, cx = (px + pr) * 0.5f;
-  renderer_.draw_text("一起分享，随时切换。", D2D1::RectF(px, card.top + 20, pr - 40, card.top + 52), t.ink, 20.0f, DWRITE_FONT_WEIGHT_BOLD);
-  draw_icon_btn(D2D1::RectF(pr - 34, card.top + 20, pr, card.top + 54), Icon::Close, false, false, [this] { modal_ = Modal::None; mark_dirty(); });
-  renderer_.draw_brand_mark(cx, card.top + 88, 52, t.ink);
-  renderer_.draw_text("Piik-RTC 原生桌面端 v" PIIK_APP_VERSION, D2D1::RectF(px, card.top + 124, pr, card.top + 148), t.ink, 14.5f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Center);
-  renderer_.draw_text("基于 C++20 + Direct3D 11 + Direct2D + WGC + 进程内 WASAPI 构建，运行时无 WebView2 内核。\n共享视频优先通过 D3D11 显存纹理直通显卡硬件编码（NVENC / AMF / QSV），降低游戏 CPU 占用。",
-                      D2D1::RectF(px, card.top + 158, pr, card.top + 220), t.muted, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, false);
-  draw_button(D2D1::RectF(px, card.top + 240, px + 114, card.top + 278), "问题排查", Icon::Help, false, false, false, false, [this] { show_troubleshoot_ = !show_troubleshoot_; mark_dirty(); }, true);
-  draw_button(D2D1::RectF(px + 124, card.top + 240, px + 230, card.top + 278), "导出诊断", Icon::Network, false, false, false, false, [this] { export_diagnostics(); }, true);
-  draw_button(D2D1::RectF(px + 240, card.top + 240, px + 362, card.top + 278), "GitHub 源码", Icon::Link, false, false, false, false, [] { open_url("https://github.com/Nth2Miss/Piik-RTC"); }, true);
-  if (show_troubleshoot_) {
-    D2D1_RECT_F tb{px, card.top + 294, pr, card.top + 432};
-    renderer_.fill_round(tb, 12.0f, t.wall);
-    renderer_.draw_text("• 硬件编码状态：进入房间后点击“连接详情”查看编码格式、耗时与路径。\n• 没有声音：请确认 Windows 为 10 2004（19041）及以上，并勾选共享音频。\n• 声网 / 即构：当前 C++ 端已内置火山引擎原生 SDK，非火山房间请用网页端。",
-                        D2D1::RectF(tb.left + 12, tb.top + 10, tb.right - 12, tb.bottom - 10), t.muted, 12.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, false);
+  renderer_.draw_text("一起分享，随时切换。", D2D1::RectF(px, card.top + 22, pr - 44, card.top + 54), t.ink, 20.0f, DWRITE_FONT_WEIGHT_BOLD);
+  draw_icon_btn(D2D1::RectF(pr - 36, card.top + 22, pr, card.top + 58), Icon::Close, false, false, [this] { modal_ = Modal::None; mark_dirty(); });
+
+  D2D1_RECT_F body_r{card.left + 4.0f, card.top + 64.0f, card.right - 4.0f, card.bottom - 12.0f};
+  float body_h = body_r.bottom - body_r.top;
+  max_modal_scroll_ = std::max(0.0f, (natural_ch - 76.0f) - body_h);
+  modal_scroll_ = std::clamp(modal_scroll_, 0.0f, max_modal_scroll_);
+  renderer_.set_clip(body_r);
+
+  float y = body_r.top + 8.0f - modal_scroll_;
+  renderer_.draw_brand_mark(cx, y + 30.0f, 60.0f, t.ink, brand_anim_sec_, t.dark);
+  y += 70.0f;
+
+  // .sw-help-brand-line: Piik-RTC + 28x28 circular GitHub icon button
+  float bw = renderer_.measure_text_width("Piik-RTC", 15.0f, DWRITE_FONT_WEIGHT_BOLD);
+  float line_w = bw + 8.0f + 28.0f;
+  float lx = cx - line_w * 0.5f;
+  renderer_.draw_text("Piik-RTC", D2D1::RectF(lx, y, lx + bw + 4.0f, y + 28.0f), t.ink, 15.0f, DWRITE_FONT_WEIGHT_BOLD);
+  D2D1_RECT_F gh_btn{lx + bw + 8.0f, y, lx + bw + 36.0f, y + 28.0f};
+  bool gh_hov = pt_in_rect(mouse_x_, mouse_y_, gh_btn);
+  if (gh_hov) renderer_.fill_round(gh_btn, 14.0f, t.wall);
+  renderer_.stroke_round(gh_btn, 14.0f, gh_hov ? t.control_edge : t.line, 1.0f);
+  renderer_.draw_icon(Icon::GitHub, (gh_btn.left + gh_btn.right) * 0.5f, (gh_btn.top + gh_btn.bottom) * 0.5f, 16.0f, gh_hov ? t.ink : t.muted);
+  if (gh_btn.bottom > body_r.top && gh_btn.top < body_r.bottom) {
+    add_hit(gh_btn, [] { open_url("https://github.com/Nth2Miss/Piik-RTC"); });
+    add_tooltip(gh_btn, "在 GitHub 查看 Piik-RTC 源码");
   }
-  renderer_.draw_text("界面风格基于 Piik 开源前端 · MIT", D2D1::RectF(px, card.bottom - 42, pr, card.bottom - 18), t.muted, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
+  y += 42.0f;
+
+  auto para = [&](const std::string& text, float h) {
+    renderer_.draw_text(text, D2D1::RectF(px, y, pr, y + h), t.ink, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, false);
+    y += h + 10.0f;
+  };
+  para("输入用户名，在大厅选择房间或创建房间。房间内每位成员都可以同时共享。", 38.0f);
+  para("点击沙发上的成员或成员列表，切换到对方的画面和声音。切换观看不会结束自己的共享。", 38.0f);
+  para("桌面端共享：点击“开始共享”选择程序或屏幕。共享程序声音只采集该程序；共享系统声音时可以过滤 Oopz、KOOK 等语音软件，避免小伙伴听到回声。在窗口内右键打开菜单。", 58.0f);
+  para("最后一人离开后，房间连续空置 15 分钟会自动关闭。", 24.0f);
+  y += 4.0f;
+
+  // .sw-help-tools: 服务状态 | 问题排查 | 诊断
+  draw_button(D2D1::RectF(px, y, px + 114, y + 48), "服务状态", Icon::Gauge, false, false, false, false, [this] {
+    modal_ = Modal::None;
+    status_return_view_ = view_;
+    status_scroll_ = 0.0f;
+    target_status_scroll_ = 0.0f;
+    view_ = View::Status;
+    refresh_service_status();
+    mark_dirty();
+  });
+  draw_button(D2D1::RectF(px + 124, y, px + 238, y + 48), "问题排查", Icon::Help, false, false, false, false, [this] { show_troubleshoot_ = !show_troubleshoot_; mark_dirty(); });
+  draw_button(D2D1::RectF(px + 248, y, px + 340, y + 48), "诊断", Icon::Network, false, false, false, false, [this] { export_diagnostics(); });
+  y += 62.0f;
+
+  if (show_troubleshoot_) {
+    D2D1_RECT_F tb{px, y, pr, y + 158.0f};
+    renderer_.fill_round(tb, 14.0f, t.wall);
+    renderer_.stroke_round(tb, 14.0f, t.line, 1.0f);
+    renderer_.draw_text(
+        "无法开始共享：要共享的窗口需要先恢复，最小化的窗口不会出现在列表里；确认桌面端已连接服务器。\n"
+        "没有声音：开始共享时勾选“共享系统声音”或“共享该程序的声音”；程序声音和语音过滤需要 Windows 10 2004（19041）及以上。\n"
+        "画面卡顿：在共享设置中降低分辨率、帧率或码率；弱网时选择“流畅优先”。\n"
+        "连接失败：确认服务端已配置所选服务商的凭据，并检查网络。\n"
+        "诊断：导出报告包含房间与媒体统计及硬件编码路径，不包含访问令牌。",
+        D2D1::RectF(tb.left + 14, tb.top + 10, tb.right - 14, tb.bottom - 10), t.muted, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, false);
+    y += 170.0f;
+  }
+
+  renderer_.draw_text("Piik-RTC v" PIIK_APP_VERSION, D2D1::RectF(px, y, pr, y + 20), t.muted, 11.0f);
+  y += 24.0f;
+  D2D1_RECT_F mit_r{px, y, px + 220, y + 24};
+  renderer_.draw_text("界面基于 Piik 开源前端 · MIT", mit_r, t.action_text, 12.5f);
+  if (mit_r.bottom > body_r.top && mit_r.top < body_r.bottom) {
+    add_hit(mit_r, [] { open_url("https://github.com/TNTcraftHIM/Piik"); });
+  }
+  renderer_.pop_clip();
 }
 
 void AppUI::draw_modal_remove() {
   const Theme& t = theme();
   float W = renderer_.width(), H = renderer_.height();
-  D2D1_RECT_F card{(W - 440) * 0.5f, (H - 210) * 0.5f, (W + 440) * 0.5f, (H + 210) * 0.5f};
+  D2D1_RECT_F card{(W - 460) * 0.5f, (H - 224) * 0.5f, (W + 460) * 0.5f, (H + 224) * 0.5f};
   draw_modal_backdrop(card);
   float px = card.left + 26, pr = card.right - 26;
-  renderer_.draw_text("关闭这个房间？", D2D1::RectF(px, card.top + 24, pr, card.top + 54), t.ink, 19.0f, DWRITE_FONT_WEIGHT_BOLD);
-  renderer_.draw_text("关闭“" + removing_room_.name + "”后，所有成员将退出，邀请链接会失效。", D2D1::RectF(px, card.top + 66, pr, card.top + 116), t.muted, 13.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, false);
-  draw_button(D2D1::RectF(pr - 224, card.bottom - 62, pr - 122, card.bottom - 22), "取消", Icon::Close, false, false, false, false, [this] { modal_ = Modal::None; mark_dirty(); }, true);
-  draw_button(D2D1::RectF(pr - 110, card.bottom - 62, pr, card.bottom - 22), "确认关闭", Icon::Stop, false, true, false, busy_.load(), [this] { remove_room(removing_room_); }, true);
+  renderer_.draw_text("关闭这个房间？", D2D1::RectF(px, card.top + 22, pr - 44, card.top + 54), t.ink, 20.0f, DWRITE_FONT_WEIGHT_BOLD);
+  draw_icon_btn(D2D1::RectF(pr - 36, card.top + 22, pr, card.top + 58), Icon::Close, false, false, [this] { modal_ = Modal::None; mark_dirty(); });
+  renderer_.draw_text("关闭“" + removing_room_.name + "”后，所有成员将退出，邀请链接会失效。", D2D1::RectF(px, card.top + 68, pr, card.top + 124), t.muted, 13.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, false);
+  renderer_.draw_line(px, card.bottom - 74, pr, card.bottom - 74, t.line, 1.0f);
+  draw_button(D2D1::RectF(px, card.bottom - 60, px + 104, card.bottom - 18), "取消", Icon::Close, false, false, false, false, [this] { modal_ = Modal::None; mark_dirty(); }, true);
+  draw_button(D2D1::RectF(pr - 114, card.bottom - 60, pr, card.bottom - 18), "确认关闭", Icon::Stop, false, true, false, busy_.load(), [this] { remove_room(removing_room_); }, true);
+}
+
+void AppUI::draw_modal_update() {
+  const Theme& t = theme();
+  float W = renderer_.width(), H = renderer_.height();
+  float cw = std::min(460.0f, W - 28.0f);
+  float ch = update_kind_ == UpdateDialogKind::Checking ? 168.0f : 244.0f;
+  D2D1_RECT_F card{(W - cw) * 0.5f, (H - ch) * 0.5f, (W + cw) * 0.5f, (H + ch) * 0.5f};
+  draw_modal_backdrop(card);
+
+  float px = card.left + 26, pr = card.right - 26;
+  std::string title = update_kind_ == UpdateDialogKind::Available ? ("发现新版本 v" + update_latest_version_) : "检查更新";
+  renderer_.draw_text(title, D2D1::RectF(px, card.top + 22, pr - 44, card.top + 54), t.ink, 20.0f, DWRITE_FONT_WEIGHT_BOLD);
+  draw_icon_btn(D2D1::RectF(pr - 36, card.top + 22, pr, card.top + 58), Icon::Close, false, false, [this] { modal_ = Modal::None; mark_dirty(); });
+
+  if (update_kind_ == UpdateDialogKind::Checking) {
+    renderer_.draw_text("正在检查更新…", D2D1::RectF(px, card.top + 78, pr, card.top + 114), t.muted, 13.5f);
+    return;
+  }
+
+  // .sw-native-gate-head (48x48 rounded icon + badge + heading)
+  bool is_err = (update_kind_ == UpdateDialogKind::Error);
+  D2D1_COLOR_F tone = is_err ? t.danger : t.live;
+  D2D1_RECT_F icon_r{px, card.top + 68, px + 48, card.top + 116};
+  renderer_.fill_round(icon_r, 14.0f, mix(tone, t.wall2, 0.14f));
+  renderer_.draw_icon(is_err ? Icon::Alert : Icon::Download, icon_r.left + 24, icon_r.top + 24, 22.0f, tone, 2.0f);
+
+  D2D1_RECT_F badge{icon_r.right + 14, card.top + 68, icon_r.right + 78, card.top + 86};
+  renderer_.fill_round(badge, 9.0f, D2D1::ColorF(tone.r, tone.g, tone.b, 0.16f));
+  renderer_.draw_text("应用更新", badge, tone, 10.5f, DWRITE_FONT_WEIGHT_BOLD, TextAlign::Center);
+
+  std::string heading = is_err ? "检查更新失败" : (update_kind_ == UpdateDialogKind::Available ? "有新版本可用" : "当前已是最新版本");
+  renderer_.draw_text(heading, D2D1::RectF(icon_r.right + 14, card.top + 90, pr, card.top + 118), t.ink, 16.0f, DWRITE_FONT_WEIGHT_BOLD);
+
+  std::string body;
+  if (is_err) {
+    body = update_error_.empty() ? "无法获取更新信息，请检查网络后重试。" : update_error_;
+  } else if (update_kind_ == UpdateDialogKind::Available) {
+    body = "当前版本 v" PIIK_APP_VERSION "，最新版本 v" + update_latest_version_ + "。可前往 GitHub Releases 下载最新版本。";
+  } else {
+    body = "当前版本 v" PIIK_APP_VERSION "，无需更新。";
+  }
+  renderer_.draw_text(body, D2D1::RectF(px, card.top + 130, pr, card.bottom - 72), t.muted, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Left, false);
+
+  if (update_kind_ == UpdateDialogKind::Latest) {
+    draw_button(D2D1::RectF(pr - 102, card.bottom - 60, pr, card.bottom - 18), "关闭", Icon::Close, false, false, false, false, [this] { modal_ = Modal::None; mark_dirty(); }, true);
+  } else if (is_err) {
+    draw_button(D2D1::RectF(pr - 224, card.bottom - 60, pr - 124, card.bottom - 18), "关闭", Icon::Close, false, false, false, false, [this] { modal_ = Modal::None; mark_dirty(); }, true);
+    draw_button(D2D1::RectF(pr - 114, card.bottom - 60, pr, card.bottom - 18), "重试检查", Icon::Refresh, true, false, false, false, [this] { check_update(true); }, true);
+  } else if (update_kind_ == UpdateDialogKind::Available) {
+    draw_button(D2D1::RectF(pr - 234, card.bottom - 60, pr - 124, card.bottom - 18), "稍后更新", Icon::Close, false, false, false, false, [this] { modal_ = Modal::None; mark_dirty(); }, true);
+    draw_button(D2D1::RectF(pr - 114, card.bottom - 60, pr, card.bottom - 18), "前往下载", Icon::Download, true, false, false, false, [this] {
+      open_url(update_download_url_.empty() ? "https://github.com/Nth2Miss/Piik-RTC/releases/latest" : update_download_url_);
+      modal_ = Modal::None;
+      mark_dirty();
+    }, true);
+  }
 }
 
 void AppUI::render() {
   dirty_.store(false);
+  any_anim_active_ = false;
   hits_.clear();
   sliders_.clear();
   inputs_.clear();
+  tooltips_.clear();
 
   bool glow = (view_ == View::Setup || view_ == View::Auth || view_ == View::Welcome);
   renderer_.begin_frame(theme(), glow);
@@ -2143,10 +3775,13 @@ void AppUI::render() {
     case Modal::Members: draw_modal_members(); break;
     case Modal::Help: draw_modal_help(); break;
     case Modal::RemoveRoom: draw_modal_remove(); break;
+    case Modal::Update: draw_modal_update(); break;
     default: break;
   }
+  renderer_.pop_transform();
 
   draw_notice();
+  draw_active_tooltip();
   renderer_.end_frame();
 }
 
@@ -2180,6 +3815,11 @@ RECT AppUI::ime_caret_rect() const {
 void AppUI::on_mouse_move(float x, float y) {
   mouse_x_ = x;
   mouse_y_ = y;
+  bool over = false;
+  for (const auto& h : hits_) {
+    if (h.hand_cursor && pt_in_rect(x, y, h.rect)) { over = true; break; }
+  }
+  over_interactive_ = over;
   if (dragging_slider_active_) {
     float frac = std::clamp((x - dragging_slider_.rect.left) / std::max(1.0f, dragging_slider_.rect.right - dragging_slider_.rect.left), 0.0f, 1.0f);
     int v = dragging_slider_.min_val + static_cast<int>(std::lround(frac * (dragging_slider_.max_val - dragging_slider_.min_val)));
@@ -2193,6 +3833,7 @@ void AppUI::on_mouse_move(float x, float y) {
 void AppUI::on_mouse_down(float x, float y) {
   mouse_x_ = x;
   mouse_y_ = y;
+  mouse_down_ = true;
   for (auto it = sliders_.rbegin(); it != sliders_.rend(); ++it) {
     if (pt_in_rect(x, y, it->rect)) {
       dragging_slider_ = *it;
@@ -2206,7 +3847,7 @@ void AppUI::on_mouse_down(float x, float y) {
   }
   for (auto it = hits_.rbegin(); it != hits_.rend(); ++it) {
     if (pt_in_rect(x, y, it->rect)) {
-      if (!it->is_input) focused_input_.clear();
+      if (!it->is_input) { focused_input_.clear(); focused_select_all_ = false; }
       auto fn = it->on_click;
       if (fn) fn();
       mark_dirty();
@@ -2214,20 +3855,35 @@ void AppUI::on_mouse_down(float x, float y) {
     }
   }
   focused_input_.clear();
+  focused_select_all_ = false;
+  invite_popover_open_ = false;
+  picker_filter_dropdown_open_ = false;
   mark_dirty();
 }
 
 void AppUI::on_mouse_up(float, float) {
+  mouse_down_ = false;
   dragging_slider_active_ = false;
+  mark_dirty();
 }
 
 void AppUI::on_mouse_wheel(float delta) {
   if (modal_ == Modal::CapturePicker) {
-    picker_scroll_ = std::max(0.0f, picker_scroll_ - delta * 56.0f);
-    mark_dirty();
-  } else if (view_ == View::Lobby) {
-    lobby_scroll_ = std::max(0.0f, lobby_scroll_ - delta * 56.0f);
-    mark_dirty();
+    if (max_picker_scroll_ <= 0.5f) { picker_scroll_ = 0.0f; target_picker_scroll_ = 0.0f; return; }
+    float next = std::clamp(target_picker_scroll_ - delta * 64.0f, 0.0f, max_picker_scroll_);
+    if (next != target_picker_scroll_) { target_picker_scroll_ = next; mark_dirty(); }
+  } else if (modal_ == Modal::Settings || modal_ == Modal::Help) {
+    if (max_modal_scroll_ <= 0.5f) { modal_scroll_ = 0.0f; target_modal_scroll_ = 0.0f; return; }
+    float next = std::clamp(target_modal_scroll_ - delta * 64.0f, 0.0f, max_modal_scroll_);
+    if (next != target_modal_scroll_) { target_modal_scroll_ = next; mark_dirty(); }
+  } else if (modal_ == Modal::None && view_ == View::Lobby) {
+    if (max_lobby_scroll_ <= 0.5f) { lobby_scroll_ = 0.0f; target_lobby_scroll_ = 0.0f; return; }
+    float next = std::clamp(target_lobby_scroll_ - delta * 64.0f, 0.0f, max_lobby_scroll_);
+    if (next != target_lobby_scroll_) { target_lobby_scroll_ = next; mark_dirty(); }
+  } else if (modal_ == Modal::None && view_ == View::Status) {
+    if (max_status_scroll_ <= 0.5f) { status_scroll_ = 0.0f; target_status_scroll_ = 0.0f; return; }
+    float next = std::clamp(target_status_scroll_ - delta * 64.0f, 0.0f, max_status_scroll_);
+    if (next != target_status_scroll_) { target_status_scroll_ = next; mark_dirty(); }
   }
 }
 
@@ -2235,7 +3891,9 @@ void AppUI::on_char(wchar_t ch) {
   auto* val = focused_value();
   if (!val) return;
   if (ch == L'\b') {
-    pop_utf8_char(*val);
+    if (focused_select_all_) { val->clear(); focused_select_all_ = false; }
+    else pop_utf8_char(*val);
+    if (focused_input_ == "search") { lobby_scroll_ = 0.0f; target_lobby_scroll_ = 0.0f; }
     mark_dirty();
     return;
   }
@@ -2248,15 +3906,24 @@ void AppUI::on_char(wchar_t ch) {
     return;
   }
   if (ch < 32) return;
+  if (focused_select_all_) { val->clear(); focused_select_all_ = false; }
   if (utf8_len(*val) >= focused_max_len()) return;
   std::wstring w(1, ch);
   val->append(util::to_utf8(w));
+  if (focused_input_ == "search") lobby_scroll_ = 0.0f;
   mark_dirty();
 }
 
 void AppUI::on_key_down(WPARAM key) {
   if (key == VK_ESCAPE) {
-    if (modal_ != Modal::None) { modal_ = Modal::None; focused_input_.clear(); mark_dirty(); }
+    if (modal_ != Modal::None) {
+      if (picker_filter_dropdown_open_) picker_filter_dropdown_open_ = false;
+      else modal_ = Modal::None;
+      focused_input_.clear();
+      focused_select_all_ = false;
+      mark_dirty();
+    }
+    else if (invite_popover_open_) { invite_popover_open_ = false; mark_dirty(); }
     else if (fullscreen_) on_fullscreen_toggle();
     else if (config_.prefs.wide && view_ == View::Room) { config_.prefs.wide = false; config_.save(); mark_dirty(); }
     return;
@@ -2264,9 +3931,11 @@ void AppUI::on_key_down(WPARAM key) {
   if (key == VK_TAB) {
     if (view_ == View::Auth) {
       focused_input_ = (focused_input_ == "auth_user") ? "auth_pass" : "auth_user";
+      focused_select_all_ = false;
       mark_dirty();
     } else if (modal_ == Modal::CreateRoom || modal_ == Modal::EditRoom) {
       focused_input_ = (focused_input_ == "room_name") ? "room_desc" : "room_name";
+      focused_select_all_ = false;
       mark_dirty();
     }
     return;
@@ -2277,12 +3946,15 @@ void AppUI::on_key_down(WPARAM key) {
     if (key == 'V') {
       std::string clip = util::read_from_clipboard(hwnd_);
       for (char& c : clip) if (c == '\r' || c == '\n') c = ' ';
+      if (focused_select_all_) { val->clear(); focused_select_all_ = false; }
       val->append(clip);
+      if (focused_input_ == "search") { lobby_scroll_ = 0.0f; target_lobby_scroll_ = 0.0f; }
       mark_dirty();
     } else if (key == 'C') {
       util::copy_to_clipboard(hwnd_, *val);
     } else if (key == 'A') {
-      // Simple clear-on-backspace hint: keep full value
+      focused_select_all_ = true;
+      mark_dirty();
     }
   }
 }

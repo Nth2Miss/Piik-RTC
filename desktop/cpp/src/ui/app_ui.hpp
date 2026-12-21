@@ -5,6 +5,7 @@
 #include <mutex>
 #include <queue>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "capture/source_list.hpp"
 #include "capture/wasapi_audio.hpp"
@@ -19,7 +20,7 @@
 namespace piik::ui {
 
 enum class View { Setup, Auth, Welcome, Lobby, Status, Room };
-enum class Modal { None, CreateRoom, EditRoom, JoinInvite, Settings, CapturePicker, Connection, Members, Help, RemoveRoom };
+enum class Modal { None, CreateRoom, EditRoom, JoinInvite, Settings, CapturePicker, Connection, Members, Help, RemoveRoom, Update };
 
 struct TextInputState {
   std::string id;
@@ -51,7 +52,10 @@ class AppUI {
   AppUI(HWND hwnd, AppConfig config);
   ~AppUI();
 
-  bool init(int width, int height);
+  bool init(int width, int height, bool skip_auto_connect = false);
+  void load_demo_view(const std::string& view_name);
+  bool save_screenshot(const std::wstring& path);
+  bool is_over_button() const { return over_interactive_; }
   void resize(int width, int height);
   void set_dpi(UINT dpi);
   void tick();
@@ -78,7 +82,10 @@ class AppUI {
   void post_ui(std::function<void()> fn);
   void drain_ui_queue();
   void show_notice(const std::string& msg, bool error = false);
-  const Theme& theme() const { return config_.dark_theme ? dark_theme_ : light_theme_; }
+  const Theme& theme() const { return active_theme_; }
+  float tween(uint64_t key, float target, float speed = 16.0f);
+  float spring(uint64_t key, float target, float stiffness = 320.0f, float damping = 21.0f);
+  static uint64_t anim_key(const char* tag, int64_t a, int64_t b = 0, const std::string& label = "");
 
   // Actions
   void connect_server(const std::string& url);
@@ -104,13 +111,20 @@ class AppUI {
 
   // Drawing primitives
   void add_hit(const D2D1_RECT_F& r, std::function<void()> fn);
-  void draw_button(const D2D1_RECT_F& r, const std::string& label, Icon icon, bool primary, bool danger, bool quiet, bool disabled, std::function<void()> fn, bool compact = false);
+  void add_tooltip(const D2D1_RECT_F& r, const std::string& text, bool below = false);
+  void draw_active_tooltip();
+  void draw_button(const D2D1_RECT_F& r, const std::string& label, Icon icon, bool primary, bool danger, bool quiet, bool disabled, std::function<void()> fn, bool compact = false, bool quiet_ink = false);
   void draw_icon_btn(const D2D1_RECT_F& r, Icon icon, bool active, bool disabled, std::function<void()> fn, bool dark_overlay = false);
   void draw_input(const std::string& id, const D2D1_RECT_F& r, std::string& value, const std::string& placeholder, Icon icon, bool password = false, bool multiline = false, size_t max_len = 160);
   void draw_chip(const D2D1_RECT_F& r, const std::string& label, bool selected, bool disabled, std::function<void()> fn);
+  void draw_dsc_chip(const D2D1_RECT_F& r, const std::string& label, bool selected, bool disabled, std::function<void()> fn);
+  void draw_checkbox(const D2D1_RECT_F& r, const std::string& label, bool checked, bool disabled, std::function<void()> fn);
   void draw_switch(const D2D1_RECT_F& r, const std::string& label, Icon icon, bool checked, std::function<void()> fn);
+  void draw_switch_item(const D2D1_RECT_F& r, const std::string& label, bool checked, std::function<void()> fn);
+  void draw_segmented_tabs(const D2D1_RECT_F& r, const std::string& lbl0, Icon ic0, const std::string& lbl1, Icon ic1, int active_idx, std::function<void(int)> on_select);
   void draw_slider(const D2D1_RECT_F& r, int value, int min_v, int max_v, std::function<void(int)> on_change, bool light_on_dark = false);
   void draw_progress(const D2D1_RECT_F& r, const UsageInfo& u);
+  void draw_progress_raw(const D2D1_RECT_F& r, bool available, double remaining, double total, bool low_warn);
   void draw_name_tag(float x, float y, const std::string& name, const std::string& identity, float& out_w);
 
   // Views
@@ -133,6 +147,7 @@ class AppUI {
   void draw_modal_members();
   void draw_modal_help();
   void draw_modal_remove();
+  void draw_modal_update();
 
   TextInputState* find_input(const std::string& id);
   std::string* focused_value();
@@ -142,6 +157,8 @@ class AppUI {
   AppConfig config_;
   Theme light_theme_ = Theme::light();
   Theme dark_theme_ = Theme::dark_mode();
+  Theme active_theme_ = Theme::light();
+  float theme_t_ = 0.0f;
   Renderer renderer_;
   net::HttpClient http_;
   net::WsClient ws_;
@@ -210,7 +227,18 @@ class AppUI {
   std::string invite_input_;
   Room removing_room_;
   Preferences draft_prefs_;
+  int settings_tab_ = 0;  // 0 = 画面, 1 = 声音
+  bool settings_details_open_ = false;
   bool show_troubleshoot_ = false;
+  bool invite_popover_open_ = false;
+  View status_return_view_ = View::Lobby;
+
+  // Update check state (.sw-native-gate / UpdatePrompt)
+  enum class UpdateDialogKind { None, Checking, Latest, Available, Error };
+  UpdateDialogKind update_kind_ = UpdateDialogKind::None;
+  std::string update_latest_version_;
+  std::string update_download_url_;
+  std::string update_error_;
 
   // Capture picker state
   std::string picker_tab_ = "window";
@@ -224,16 +252,63 @@ class AppUI {
   capture::SourceListResult sources_;
   bool sources_loading_ = false;
   float picker_scroll_ = 0.0f;
+  float target_picker_scroll_ = 0.0f;
+  float max_picker_scroll_ = 0.0f;
   float lobby_scroll_ = 0.0f;
+  float target_lobby_scroll_ = 0.0f;
+  float max_lobby_scroll_ = 0.0f;
+  float status_scroll_ = 0.0f;
+  float target_status_scroll_ = 0.0f;
+  float max_status_scroll_ = 0.0f;
+  float modal_scroll_ = 0.0f;
+  float target_modal_scroll_ = 0.0f;
+  float max_modal_scroll_ = 0.0f;
+
+  // Hover tooltip state (.lr-comic-tip.is-text)
+  struct TooltipTarget {
+    D2D1_RECT_F rect;
+    std::string text;
+    bool below = false;
+  };
+  std::vector<TooltipTarget> tooltips_;
+  std::string hover_tip_text_;
+  D2D1_RECT_F hover_tip_rect_{};
+  bool hover_tip_below_ = false;
+  float hover_tip_sec_ = 0.0f;
+  float tip_alpha_ = 0.0f;
+
+  // Motion & spring animation state
+  struct AnimVal {
+    float val = 0.0f;
+    float vel = 0.0f;
+    bool init = false;
+  };
+  std::unordered_map<uint64_t, AnimVal> anims_;
+  float dt_ = 0.016f;
+  int64_t last_qpc_ = 0;
+  int64_t qpc_freq_ = 0;
+  bool any_anim_active_ = false;
+  float brand_anim_sec_ = 0.0f;
+  bool brand_hover_prev_ = false;
+  Modal prev_modal_ = Modal::None;
+  float modal_anim_t_ = 1.0f;
+  float notice_anim_t_ = 0.0f;
+  bool prev_has_video_ = false;
+  float crt_anim_t_ = 1.0f;
+  float wide_t_ = 0.0f;
+  View prev_view_ = View::Setup;
 
   // Interaction state
   float mouse_x_ = -1.0f;
   float mouse_y_ = -1.0f;
+  bool mouse_down_ = false;
   std::vector<HitTarget> hits_;
   std::vector<SliderTarget> sliders_;
   std::vector<TextInputState> inputs_;
   std::string focused_input_;
+  bool focused_select_all_ = false;
   bool dragging_slider_active_ = false;
+  bool over_interactive_ = false;
   SliderTarget dragging_slider_{};
   D2D1_RECT_F focused_rect_{};
   bool modal_click_consumed_ = false;

@@ -309,6 +309,7 @@ void VolcProvider::leave() {
   joined_.store(false);
   publishing_video_.store(false);
   publishing_audio_.store(false);
+  impl->callbacks = {};
   if (impl->room) {
     impl->room->publishStreamVideo(false);
     impl->room->publishStreamAudio(false);
@@ -317,13 +318,19 @@ void VolcProvider::leave() {
     impl->room = nullptr;
   }
   if (impl->engine) {
+    // Detach all remote sinks before destroying the engine.
+    std::lock_guard<std::mutex> slock(impl->sink_gate);
+    for (const auto& [stream_id, _] : impl->sinks) {
+      bytertc::RemoteVideoSinkConfig cfg{};
+      impl->engine->setRemoteVideoSink(stream_id.c_str(), nullptr, cfg);
+    }
+    impl->sinks.clear();
+    // Do not call setVideoSourceHWDeviceContext(engine, nullptr) (SDK dereferences
+    // non-null hw_context) and do not call hw_ctx->release() after destroyRTCEngine().
     bytertc::IRTCEngine::destroyRTCEngine();
     impl->engine = nullptr;
   }
-  if (impl->hw_ctx) {
-    impl->hw_ctx->release();
-    impl->hw_ctx = nullptr;
-  }
+  impl->hw_ctx = nullptr;
   delete impl;
   d3d11_active_.store(false);
   bgra_fallback_.store(false);

@@ -23,6 +23,15 @@ void apply_dwm_dark_titlebar(HWND hwnd, bool dark) {
 
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
+    case WM_GETMINMAXINFO: {
+      auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+      if (mmi) {
+        float scale = std::max(1.0f, static_cast<float>(GetDpiForWindow(hwnd)) / 96.0f);
+        mmi->ptMinTrackSize.x = static_cast<LONG>(900 * scale);
+        mmi->ptMinTrackSize.y = static_cast<LONG>(620 * scale);
+      }
+      return 0;
+    }
     case WM_SIZE:
       if (g_app && wp != SIZE_MINIMIZED) {
         g_app->resize(LOWORD(lp), HIWORD(lp));
@@ -51,6 +60,12 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       EndPaint(hwnd, &ps);
       return 0;
     }
+    case WM_SETCURSOR:
+      if (g_app && LOWORD(lp) == HTCLIENT) {
+        SetCursor(LoadCursorW(nullptr, g_app->is_over_button() ? IDC_HAND : IDC_ARROW));
+        return TRUE;
+      }
+      break;
     case WM_ERASEBKGND:
       return 1;
     case WM_MOUSEMOVE:
@@ -132,15 +147,31 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-std::wstring parse_server_arg(LPWSTR cmdline) {
+struct CmdArgs {
+  std::wstring server;
+  std::wstring demo_view;
+  std::wstring screenshot;
+  int width = 0;
+  int height = 0;
+};
+
+CmdArgs parse_args(LPWSTR) {
   int argc = 0;
-  LPWSTR* argv = CommandLineToArgvW(cmdline, &argc);
-  std::wstring out;
+  LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+  CmdArgs out;
   if (argv) {
     for (int i = 1; i < argc; ++i) {
       std::wstring arg = argv[i];
-      if (arg.rfind(L"--server=", 0) == 0) {
-        out = arg.substr(9);
+      if (arg.rfind(L"--server=", 0) == 0) out.server = arg.substr(9);
+      else if (arg.rfind(L"--demo-view=", 0) == 0) out.demo_view = arg.substr(12);
+      else if (arg.rfind(L"--screenshot=", 0) == 0) out.screenshot = arg.substr(13);
+      else if (arg.rfind(L"--size=", 0) == 0) {
+        std::wstring sz = arg.substr(7);
+        size_t xp = sz.find(L'x');
+        if (xp != std::wstring::npos) {
+          out.width = _wtoi(sz.substr(0, xp).c_str());
+          out.height = _wtoi(sz.substr(xp + 1).c_str());
+        }
       }
     }
     LocalFree(argv);
@@ -154,8 +185,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
+  auto args = parse_args(lpCmdLine);
   piik::AppConfig config;
-  config.load(parse_server_arg(lpCmdLine));
+  config.load(args.server);
 
   WNDCLASSEXW wc{};
   wc.cbSize = sizeof(wc);
@@ -168,8 +200,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
   wc.lpszClassName = L"PiikRtcNativeWindow";
   RegisterClassExW(&wc);
 
-  int w = std::max(980, config.width);
-  int h = std::max(640, config.height);
+  int w = args.width > 0 ? args.width : std::max(980, config.width);
+  int h = args.height > 0 ? args.height : std::max(640, config.height);
   int x = config.x;
   int y = config.y;
   if (x == -2147483647 || y == -2147483647) {
@@ -196,7 +228,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
   RECT rc{};
   GetClientRect(hwnd, &rc);
-  if (!app.init(rc.right - rc.left, rc.bottom - rc.top)) {
+  if (!app.init(rc.right - rc.left, rc.bottom - rc.top, !args.demo_view.empty())) {
     MessageBoxW(hwnd, L"无法初始化 Direct3D 11 / Direct2D 渲染引擎。", L"Piik-RTC", MB_OK | MB_ICONERROR);
     g_app = nullptr;
     DestroyWindow(hwnd);
@@ -204,9 +236,22 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     return 1;
   }
 
+  if (!args.demo_view.empty()) {
+    app.load_demo_view(piik::util::to_utf8(args.demo_view));
+  }
+
   ShowWindow(hwnd, nCmdShow);
   UpdateWindow(hwnd);
-  SetTimer(hwnd, kTickTimerId, 16, nullptr);
+
+  if (!args.screenshot.empty()) {
+    app.save_screenshot(args.screenshot);
+    g_app = nullptr;
+    DestroyWindow(hwnd);
+    CoUninitialize();
+    return 0;
+  }
+
+  SetTimer(hwnd, kTickTimerId, 8, nullptr);
 
   MSG msg{};
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

@@ -28,21 +28,19 @@ void WsClient::disconnect() {
   connected_.store(false);
   {
     std::lock_guard<std::mutex> lock(send_gate_);
+    // Only close the WebSocket handle to unblock WinHttpWebSocketReceive;
+    // run_loop owns closing conn/session after it exits receive.
     if (ws_) {
-      WinHttpWebSocketClose(static_cast<HINTERNET>(ws_), WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
       WinHttpCloseHandle(static_cast<HINTERNET>(ws_));
       ws_ = nullptr;
     }
-    if (conn_) {
-      WinHttpCloseHandle(static_cast<HINTERNET>(conn_));
-      conn_ = nullptr;
-    }
-    if (session_) {
-      WinHttpCloseHandle(static_cast<HINTERNET>(session_));
-      session_ = nullptr;
-    }
   }
   if (thread_.joinable()) thread_.join();
+  {
+    std::lock_guard<std::mutex> lock(send_gate_);
+    conn_ = nullptr;
+    session_ = nullptr;
+  }
 }
 
 bool WsClient::send_json(const json::Value& value) {
