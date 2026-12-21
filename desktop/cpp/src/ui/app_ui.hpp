@@ -201,6 +201,7 @@ class AppUI {
   std::string auth_pass_;
   bool auth_remember_ = true;
   std::string server_input_;
+  std::string server_version_;
   std::string name_input_;
 
   // Lobby & status state
@@ -352,6 +353,7 @@ class AppUI {
   std::vector<SliderTarget> sliders_;
   std::vector<TextInputState> inputs_;
   std::string focused_input_;
+  size_t input_cursor_ = 0;
   bool focused_select_all_ = false;
   bool dragging_slider_active_ = false;
   bool over_interactive_ = false;

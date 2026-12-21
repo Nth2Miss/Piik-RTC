@@ -711,8 +711,9 @@ void AppUI::connect_server(const std::string& raw_url) {
 
   std::thread([this, origin] {
     auto cfg = http_.get("/api/config");
+    auto version = http_.get("/api/version");
     if (shutting_down_.load()) return;
-    post_ui([this, origin, cfg] {
+    post_ui([this, origin, cfg, version] {
       busy_.store(false);
       if (cfg.auth_required) {
         view_ = View::Auth;
@@ -728,6 +729,7 @@ void AppUI::connect_server(const std::string& raw_url) {
         return;
       }
       auto j = cfg.json();
+      server_version_ = version.ok() ? version.json()["version"].str() : "—";
       any_provider_configured_ = j["configured"].as_bool(false);
       const auto& p = j["providers"];
       for (int i = 0; i < 4; ++i) providers_configured_[i] = p[kProviderOrder[i]].as_bool(false);
@@ -1706,8 +1708,11 @@ void AppUI::start_native_install() {
     if (shutting_down_.load()) return;
     post_ui([this, prov, ok, err] {
       if (native_cancel_.load()) {
+        bool had_pending_room = native_has_pending_room_;
         modal_ = Modal::None;
         native_stage_ = NativeInstallStage::Confirm;
+        native_has_pending_room_ = false;
+        if (had_pending_room) refresh_rooms();
         mark_dirty();
         return;
       }
@@ -1937,7 +1942,7 @@ void AppUI::draw_input(const std::string& id, const D2D1_RECT_F& r, std::string&
 
   if (focused) focused_rect_ = r;
   inputs_.push_back({id, value, placeholder, password, multiline, max_len, r});
-  hits_.push_back({r, [this, id] { focused_input_ = id; focused_select_all_ = false; mark_dirty(); }, true, id, false});
+  hits_.push_back({r, [this, id, value] { focused_input_ = id; focused_select_all_ = false; input_cursor_ = value.size(); mark_dirty(); }, true, id, false});
 }
 
 void AppUI::draw_chip(const D2D1_RECT_F& r, const std::string& label, bool selected, bool disabled, std::function<void()> fn) {
@@ -2321,9 +2326,8 @@ void AppUI::draw_setup() {
   }
 
   renderer_.draw_line(px, card.bottom - 44, pr, card.bottom - 44, t.line, 1.0f);
-  renderer_.draw_text("v" PIIK_APP_VERSION, D2D1::RectF(px, card.bottom - 38, pr, card.bottom - 10), t.muted, 11.0f);
-  renderer_.draw_text("Piik-RTC C++ 原生桌面端", D2D1::RectF(px, card.bottom - 38, pr, card.bottom - 10), t.muted, 11.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Right);
-  renderer_.draw_text("WGC 显存直通 · 显卡硬件编码（NVENC / AMF / QSV）· 低内存原生客户端", D2D1::RectF(cx - 280, card.bottom + 18, cx + 280, card.bottom + 42), t.muted, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
+  renderer_.draw_text("服务端版本 v" + (server_version_.empty() ? "—" : server_version_), D2D1::RectF(px, card.bottom - 38, pr - 180, card.bottom - 10), t.muted, 11.0f);
+  renderer_.draw_text("桌面端版本 v" PIIK_APP_VERSION, D2D1::RectF(pr - 180, card.bottom - 38, pr, card.bottom - 10), t.muted, 11.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Right);
 }
 
 void AppUI::draw_auth() {
@@ -4015,7 +4019,7 @@ void AppUI::draw_modal_help() {
     y += 170.0f;
   }
 
-  renderer_.draw_text("Piik-RTC v" PIIK_APP_VERSION, D2D1::RectF(px, y, pr, y + 20), t.muted, 11.0f);
+  renderer_.draw_text("服务端版本 v" + (server_version_.empty() ? "—" : server_version_) + " · 桌面端版本 v" PIIK_APP_VERSION, D2D1::RectF(px, y, pr, y + 20), t.muted, 11.0f);
   y += 24.0f;
   D2D1_RECT_F mit_r{px, y, px + 220, y + 24};
   renderer_.draw_text("界面基于 Piik 开源前端 · MIT", mit_r, t.action_text, 12.5f);
@@ -4181,8 +4185,10 @@ void AppUI::draw_modal_native_install() {
   renderer_.draw_text("原生运行时安装", D2D1::RectF(px, card.top + 22, pr - 44, card.top + 54), t.ink, 20.0f, DWRITE_FONT_WEIGHT_BOLD);
   draw_icon_btn(D2D1::RectF(pr - 36, card.top + 22, pr, card.top + 58), Icon::Close, false, false, [this] {
     if (native_stage_ == NativeInstallStage::Downloading) native_cancel_.store(true);
+    bool had_pending_room = native_has_pending_room_;
     native_has_pending_room_ = false;
     modal_ = Modal::None;
+    if (had_pending_room) refresh_rooms();
     mark_dirty();
   });
 
@@ -4243,8 +4249,10 @@ void AppUI::draw_modal_native_install() {
     }, true);
   } else {
     draw_button(D2D1::RectF(pr - 246, card.bottom - 60, pr - 144, card.bottom - 18), "暂不安装", Icon::Close, false, false, false, false, [this] {
+      bool had_pending_room = native_has_pending_room_;
       native_has_pending_room_ = false;
       modal_ = Modal::None;
+      if (had_pending_room) refresh_rooms();
       mark_dirty();
     }, true);
     draw_button(D2D1::RectF(pr - 134, card.bottom - 60, pr, card.bottom - 18), "立即下载安装", Icon::Download, true, false, false, false, [this] {
@@ -4357,6 +4365,25 @@ void AppUI::on_mouse_down(float x, float y) {
   }
   for (auto it = hits_.rbegin(); it != hits_.rend(); ++it) {
     if (pt_in_rect(x, y, it->rect)) {
+      if (it->is_input) {
+        focused_input_ = it->input_id;
+        focused_select_all_ = false;
+        for (const auto& input : inputs_) if (input.id == it->input_id) {
+          auto* value = focused_value();
+          if (value) {
+            input_cursor_ = value->size();
+            float target = std::max(0.0f, x - input.rect.left - 42.0f);
+            for (size_t pos = 0; pos <= value->size();) {
+              float width = renderer_.measure_text_width(value->substr(0, pos), 14.0f);
+              if (width >= target) { input_cursor_ = pos; break; }
+              if (pos == value->size()) break;
+              ++pos;
+              while (pos < value->size() && (static_cast<unsigned char>((*value)[pos]) & 0xC0) == 0x80) ++pos;
+            }
+          }
+          break;
+        }
+      }
       if (!it->is_input) { focused_input_.clear(); focused_select_all_ = false; }
       auto fn = it->on_click;
       if (fn) fn();
@@ -4401,8 +4428,13 @@ void AppUI::on_char(wchar_t ch) {
   auto* val = focused_value();
   if (!val) return;
   if (ch == L'\b') {
-    if (focused_select_all_) { val->clear(); focused_select_all_ = false; }
-    else pop_utf8_char(*val);
+    if (focused_select_all_) { val->clear(); focused_select_all_ = false; input_cursor_ = 0; }
+    else if (input_cursor_ > 0) {
+      size_t start = input_cursor_ - 1;
+      while (start > 0 && (static_cast<unsigned char>((*val)[start]) & 0xC0) == 0x80) --start;
+      val->erase(start, input_cursor_ - start);
+      input_cursor_ = start;
+    }
     if (focused_input_ == "search") { lobby_scroll_ = 0.0f; target_lobby_scroll_ = 0.0f; }
     mark_dirty();
     return;
@@ -4416,10 +4448,12 @@ void AppUI::on_char(wchar_t ch) {
     return;
   }
   if (ch < 32) return;
-  if (focused_select_all_) { val->clear(); focused_select_all_ = false; }
+  if (focused_select_all_) { val->clear(); focused_select_all_ = false; input_cursor_ = 0; }
   if (utf8_len(*val) >= focused_max_len()) return;
   std::wstring w(1, ch);
-  val->append(util::to_utf8(w));
+  std::string inserted = util::to_utf8(w);
+  val->insert(input_cursor_, inserted);
+  input_cursor_ += inserted.size();
   if (focused_input_ == "search") lobby_scroll_ = 0.0f;
   mark_dirty();
 }
@@ -4475,6 +4509,16 @@ void AppUI::on_key_down(WPARAM key) {
       focused_select_all_ = true;
       mark_dirty();
     }
+  }
+  auto* val = focused_value();
+  if (!val) return;
+  if (key == VK_LEFT || key == VK_RIGHT || key == VK_HOME || key == VK_END) {
+    focused_select_all_ = false;
+    if (key == VK_HOME) input_cursor_ = 0;
+    else if (key == VK_END) input_cursor_ = val->size();
+    else if (key == VK_LEFT && input_cursor_ > 0) { --input_cursor_; while (input_cursor_ > 0 && (static_cast<unsigned char>((*val)[input_cursor_]) & 0xC0) == 0x80) --input_cursor_; }
+    else if (key == VK_RIGHT && input_cursor_ < val->size()) { ++input_cursor_; while (input_cursor_ < val->size() && (static_cast<unsigned char>((*val)[input_cursor_]) & 0xC0) == 0x80) ++input_cursor_; }
+    mark_dirty();
   }
 }
 

@@ -12,6 +12,7 @@ import { QuotaMonitor, QUOTA_RESERVE_MINUTES } from './quota/monitor.js';
 import { clientIp, logEvent, providerLabel, roomLabel } from './shared/log.js';
 import { compareVersions, effectiveClientVersion } from './shared/version.js';
 import { attachBotRoutes, PROVIDER_ORDER } from './bot/api.js';
+import packageInfo from '../package.json' with { type: 'json' };
 
 const secret = () => randomBytes(24).toString('base64url');
 const hour = 3600;
@@ -150,6 +151,7 @@ export function createApp(env = process.env, store = new RoomStore(), options = 
   }
   attachBotRoutes(app, { env, providers, createRoomFor });
   app.get('/api/config', (_req, res) => res.json({ configured:Object.values(providers).some(Boolean), realtime:true, providers }));
+  app.get('/api/version', (_req, res) => res.json({ version: packageInfo.version }));
   app.get('/api/service-status', async (_req, res) => res.json(await monitor.check()));
   app.get('/api/profile', (req, res) => res.json({ name: store.profile(req.identity)?.name || null }));
   app.post('/api/profile', (req, res) => {

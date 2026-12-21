@@ -834,7 +834,10 @@ export function createRoomService() {
     }),
     saveRoom:(fields:{name:string;description:string;provider?:RtcProvider}, room?:Room) => run(async () => {
       const saved = await api<Room>(room ? `/api/rooms/${room.id}` : '/api/rooms', fields, room ? 'PATCH' : 'POST');
-      if (room) emit({ room:saved }); else await enter(saved);
+      if (room) emit({ room:saved }); else {
+        await refreshRooms();
+        await enter(saved);
+      }
       await refreshRooms();
     }),
     removeRoom:(room:Room) => run(async () => {
