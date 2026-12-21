@@ -22,6 +22,7 @@
 
 - 桌面端内置火山（`volc` / `volc2`）、声网（`agora`）、即构（`zego`）三家 C++ 原生 SDK 适配。
 - 进入房间或开启共享前若本地尚未安装对应运行时，客户端会弹窗提示从各服务商官方 CDN（`portal.volccdn.com` / `download.agora.io` / `artifact-node.zego.cloud`）下载压缩包、校验固定 SHA-256，并仅提取所需的 64 位 DLL 至 `%LOCALAPPDATA%\PiikRTC\native-<provider>\<version>\`；也可在「共享与观看设置 → 原生共享组件」提前安装或重装。
+- 设置页的「原生共享组件」统一管理火山、声网和即构运行库，支持查看状态、按需下载安装、重新安装和卸载。随客户端内置的组件只能使用，不能单独卸载。卸载正在使用的组件前客户端会先离开当前原生 RTC 连接。
 - 声网与即构受其桌面 SDK 接口限制通过 BGRA 帧推送配合 GPU 硬编推流；火山支持 D3D11 纹理/NV12 零拷贝 GPU 直通。
 
 ## 构建与内嵌服务端地址

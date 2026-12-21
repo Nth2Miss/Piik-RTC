@@ -51,6 +51,7 @@ class NativeRuntime {
   static bool headers_compiled_for(const std::string& provider);
   static std::wstring resolve_directory(const std::string& provider);
   static RuntimeStatus status(const std::string& provider);
+  static bool uninstall(const std::string& provider, std::string& error);
 
   static bool install(net::HttpClient& http,
                       const std::string& provider,

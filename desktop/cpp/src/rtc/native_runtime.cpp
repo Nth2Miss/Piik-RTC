@@ -305,6 +305,28 @@ RuntimeStatus NativeRuntime::status(const std::string& provider) {
   return st;
 }
 
+bool NativeRuntime::uninstall(const std::string& provider, std::string& error) {
+  error.clear();
+  const RuntimeSpec* spec = spec_for(provider);
+  if (!spec) {
+    error = "不支持的服务商组件。";
+    return false;
+  }
+  if (bundled_directory(*spec).size() > 0) {
+    error = "该组件随客户端内置，无法单独卸载。";
+    return false;
+  }
+  std::wstring root = install_root(*spec);
+  if (!util::dir_exists(root)) return true;
+  util::delete_directory_recursive(root);
+  if (util::dir_exists(root)) {
+    error = "卸载" + spec->title + "失败，文件可能正在被占用。";
+    return false;
+  }
+  util::log_write("native runtime uninstalled: " + spec->key);
+  return true;
+}
+
 bool NativeRuntime::install(net::HttpClient& http,
                             const std::string& provider,
                             const std::atomic<bool>& cancel_flag,

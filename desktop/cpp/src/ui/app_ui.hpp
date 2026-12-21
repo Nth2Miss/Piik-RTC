@@ -25,7 +25,7 @@
 namespace piik::ui {
 
 enum class View { Setup, Auth, Welcome, Lobby, Status, Room };
-enum class Modal { None, CreateRoom, EditRoom, JoinInvite, Settings, CapturePicker, Connection, Members, Help, RemoveRoom, Update, NativeInstall };
+enum class Modal { None, CreateRoom, EditRoom, JoinInvite, Settings, NativeComponents, CapturePicker, Connection, Members, Help, RemoveRoom, Update, NativeInstall };
 
 struct TextInputState {
   std::string id;
@@ -154,6 +154,7 @@ class AppUI {
   void draw_modal_create_edit();
   void draw_modal_join_invite();
   void draw_modal_settings();
+  void draw_modal_native_components();
   void draw_modal_capture();
   void draw_modal_connection();
   void draw_modal_members();

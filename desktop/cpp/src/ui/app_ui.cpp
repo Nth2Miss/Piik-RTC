@@ -2183,6 +2183,19 @@ void AppUI::draw_header() {
   add_tooltip(theme_r, config_.dark_theme ? "切换为浅色模式" : "切换为深色模式", true);
   rx -= 86.0f;
 
+  // Native component manager shortcut
+  if (view_ != View::Welcome && view_ != View::Setup && view_ != View::Auth) {
+    D2D1_RECT_F component_r{rx - 118, 12, rx, 56};
+    draw_button(component_r, "组件管理", Icon::Download, false, false, false, false, [this] {
+      settings_tab_ = 0;
+      settings_details_open_ = true;
+      modal_ = Modal::NativeComponents;
+      mark_dirty();
+    }, true);
+    add_tooltip(component_r, "管理火山、声网和即构原生组件", true);
+    rx -= 128.0f;
+  }
+
   // Service status button (outside room)
   if (view_ != View::Room && view_ != View::Welcome && view_ != View::Setup && view_ != View::Auth) {
     D2D1_RECT_F st_r{rx - 98, 12, rx, 56};
@@ -3430,11 +3443,27 @@ void AppUI::draw_modal_settings() {
       std::string ver = st.installed_version.empty() ? st.version : st.installed_version;
       std::string meta = "v" + ver + " · " + st.size_hint;
       renderer_.draw_text(meta, D2D1::RectF(cr.left + 12, cr.top + 31, cr.right - 12, cr.top + 48), t.muted, 11.0f);
-      D2D1_RECT_F btn_r{cr.left + 12, cr.top + 52, cr.right - 12, cr.top + 78};
+      D2D1_RECT_F btn_r{cr.left + 12, cr.top + 52, cr.left + 112, cr.top + 78};
       if (hit_ok(btn_r)) {
         draw_button(btn_r, st.available ? "重新安装" : "下载安装", st.available ? Icon::Refresh : Icon::Download,
                     !st.available, false, false, false,
                     [this, key = std::string(rt_keys[i])] { open_native_install(key, false, false, true); }, true, true);
+      }
+      if (st.available && !st.bundled) {
+        D2D1_RECT_F uninstall_r{cr.right - 112, cr.top + 52, cr.right - 12, cr.top + 78};
+        draw_button(uninstall_r, "卸载", Icon::Close, false, true, false, false,
+                    [this, key = std::string(rt_keys[i])] {
+                      if (active_rtc() && rtc::NativeRuntime::canonical_key(current_room_.provider) == key) {
+                        active_rtc()->leave();
+                      }
+                      std::string err;
+                      if (rtc::NativeRuntime::uninstall(key, err)) {
+                        show_notice("已卸载" + rtc::NativeRuntime::spec_for(key)->title + "。");
+                      } else {
+                        show_notice(err.empty() ? "组件卸载失败。" : err, true);
+                      }
+                      mark_dirty();
+                    }, true, true);
       }
     }
   } else {
@@ -3498,6 +3527,38 @@ void AppUI::draw_modal_settings() {
     modal_ = Modal::None;
     mark_dirty();
   }, true);
+}
+
+void AppUI::draw_modal_native_components() {
+  const Theme& t = theme();
+  float W = renderer_.width(), H = renderer_.height();
+  float cw = std::min(760.0f, W - 28.0f), ch = 260.0f;
+  D2D1_RECT_F card{(W - cw) * 0.5f, (H - ch) * 0.5f, (W + cw) * 0.5f, (H + ch) * 0.5f};
+  draw_modal_backdrop(card);
+  float px = card.left + 26, pr = card.right - 26;
+  renderer_.draw_text("组件管理", D2D1::RectF(px, card.top + 22, pr - 44, card.top + 54), t.ink, 20.0f, DWRITE_FONT_WEIGHT_BOLD);
+  draw_icon_btn(D2D1::RectF(pr - 36, card.top + 22, pr, card.top + 58), Icon::Close, false, false, [this] { modal_ = Modal::None; mark_dirty(); });
+  renderer_.draw_text("按需下载、校验、重新安装或卸载三家官方原生运行库", D2D1::RectF(px, card.top + 70, pr, card.top + 92), t.muted, 12.0f);
+  const char* keys[3] = {"volc", "agora", "zego"};
+  float gap = 12.0f, nw = (pr - px - gap * 2) / 3.0f;
+  for (int i = 0; i < 3; ++i) {
+    auto st = rtc::NativeRuntime::status(keys[i]);
+    D2D1_RECT_F cr{px + i * (nw + gap), card.top + 108, px + i * (nw + gap) + nw, card.top + 206};
+    renderer_.fill_round(cr, 14.0f, t.wall);
+    renderer_.stroke_round(cr, 14.0f, st.available ? mix(t.live, t.line, 0.5f) : t.line, 1.0f);
+    renderer_.draw_text(st.title, D2D1::RectF(cr.left + 12, cr.top + 10, cr.right - 12, cr.top + 30), t.ink, 13.0f, DWRITE_FONT_WEIGHT_BOLD);
+    renderer_.draw_text("v" + (st.installed_version.empty() ? st.version : st.installed_version) + " · " + st.size_hint, D2D1::RectF(cr.left + 12, cr.top + 34, cr.right - 12, cr.top + 52), t.muted, 11.0f);
+    draw_button(D2D1::RectF(cr.left + 12, cr.top + 64, st.available && !st.bundled ? cr.left + 112 : cr.right - 12, cr.top + 90), st.available ? "重新安装" : "下载安装", st.available ? Icon::Refresh : Icon::Download, !st.available, false, false, false, [this, key = std::string(keys[i])] { open_native_install(key, false, false, true); }, true, true);
+    if (st.available && !st.bundled) {
+      draw_button(D2D1::RectF(cr.right - 112, cr.top + 64, cr.right - 12, cr.top + 90), "卸载", Icon::Close, false, true, false, false, [this, key = std::string(keys[i])] {
+        std::string error;
+        if (rtc::NativeRuntime::uninstall(key, error)) show_notice("已卸载" + rtc::NativeRuntime::spec_for(key)->title + "。");
+        else show_notice(error.empty() ? "组件卸载失败。" : error, true);
+        mark_dirty();
+      }, true, true);
+    }
+  }
+  draw_button(D2D1::RectF(pr - 104, card.bottom - 46, pr, card.bottom - 14), "关闭", Icon::Close, false, false, false, false, [this] { modal_ = Modal::None; mark_dirty(); }, true);
 }
 
 void AppUI::draw_modal_capture() {
@@ -3925,7 +3986,7 @@ void AppUI::draw_modal_help() {
   para("最后一人离开后，房间连续空置 15 分钟会自动关闭。", 24.0f);
   y += 4.0f;
 
-  // .sw-help-tools: 服务状态 | 问题排查 | 诊断
+  // .sw-help-tools: 服务状态 | 组件管理 | 问题排查 | 诊断
   draw_button(D2D1::RectF(px, y, px + 114, y + 48), "服务状态", Icon::Gauge, false, false, false, false, [this] {
     modal_ = Modal::None;
     status_return_view_ = view_;
@@ -3935,8 +3996,9 @@ void AppUI::draw_modal_help() {
     refresh_service_status();
     mark_dirty();
   });
-  draw_button(D2D1::RectF(px + 124, y, px + 238, y + 48), "问题排查", Icon::Help, false, false, false, false, [this] { show_troubleshoot_ = !show_troubleshoot_; mark_dirty(); });
-  draw_button(D2D1::RectF(px + 248, y, px + 340, y + 48), "诊断", Icon::Network, false, false, false, false, [this] { export_diagnostics(); });
+  draw_button(D2D1::RectF(px + 124, y, px + 238, y + 48), "组件管理", Icon::Download, false, false, false, false, [this] { modal_ = Modal::NativeComponents; show_troubleshoot_ = false; mark_dirty(); });
+  draw_button(D2D1::RectF(px + 248, y, px + 362, y + 48), "问题排查", Icon::Help, false, false, false, false, [this] { show_troubleshoot_ = !show_troubleshoot_; mark_dirty(); });
+  draw_button(D2D1::RectF(px + 372, y, px + 464, y + 48), "诊断", Icon::Network, false, false, false, false, [this] { export_diagnostics(); });
   y += 62.0f;
 
   if (show_troubleshoot_) {
@@ -4216,6 +4278,7 @@ void AppUI::render() {
     case Modal::EditRoom: draw_modal_create_edit(); break;
     case Modal::JoinInvite: draw_modal_join_invite(); break;
     case Modal::Settings: draw_modal_settings(); break;
+    case Modal::NativeComponents: draw_modal_native_components(); break;
     case Modal::CapturePicker: draw_modal_capture(); break;
     case Modal::Connection: draw_modal_connection(); break;
     case Modal::Members: draw_modal_members(); break;
