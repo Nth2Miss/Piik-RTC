@@ -1512,11 +1512,6 @@ void AppUI::start_share(const CaptureSelection& sel) {
   share_has_audio_ = (sel.audio_mode != "none");
 
   std::string err;
-  if (!rtc->start_video(tw, th, config_.prefs.fps, bitrate, config_.prefs.optimization, err)) {
-    show_notice(err, true);
-    return;
-  }
-
   bool ok = wgc_->start(
       sel,
       tw, th, config_.prefs.fps,
@@ -1548,14 +1543,11 @@ void AppUI::start_share(const CaptureSelection& sel) {
       err);
 
   if (!ok) {
-    rtc->stop_video();
     show_notice(err, true);
     return;
   }
-  if (rtc->needs_bgra_fallback() && wgc_) {
-    wgc_->set_readback_enabled(true);
-  }
 
+  bool audio_ready = false;
   if (sel.audio_mode != "none") {
     capture::AudioMode amode = capture::AudioMode::System;
     DWORD pid = 0;
@@ -1571,11 +1563,24 @@ void AppUI::start_share(const CaptureSelection& sel) {
               post_ui([this, msg] { show_notice(piik::t("capture.audioNotice", {{"message", msg}}), true); });
             },
             aerr)) {
-      rtc->start_audio();
+      audio_ready = true;
     } else {
       share_has_audio_ = false;
       show_notice(piik::t("capture.desktopAudioFailedVideoOnly", {{"error", aerr}}), true);
     }
+  }
+
+  if (!rtc->start_video(tw, th, config_.prefs.fps, bitrate, config_.prefs.optimization, err)) {
+    audio_.stop();
+    wgc_->stop();
+    show_notice(err, true);
+    return;
+  }
+  if (rtc->needs_bgra_fallback() && wgc_) {
+    wgc_->set_readback_enabled(true);
+  }
+  if (audio_ready) {
+    rtc->start_audio();
   }
 
   sharing_ = true;

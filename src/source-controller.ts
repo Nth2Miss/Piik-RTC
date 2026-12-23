@@ -73,6 +73,21 @@ export class SourceController {
   }
   async select(uid?: UID, refresh = false): Promise<void> {
     clearTimeout(this.republishTimer); this.republishTimer = undefined;
+    if (!refresh && uid !== undefined && uid === this.selected && this.subscribing) {
+      const current = this.options.remote(uid);
+      if (current && current === this.subscribed && current.hasVideo && this.subscribedRevision === current.publicationRevision) {
+        // Keep an in-flight subscription for the same publication alive so a late
+        // audio publication does not abort video and trigger a racing unsubscribe.
+        const revision = this.revision;
+        this.chain = this.chain.then(async () => {
+          if (revision !== this.revision) return;
+          if (current === this.subscribed && this.subscribedRevision === current.publicationRevision && current.hasVideo && this.playing && this.playing === current.videoTrack) {
+            await this.syncAudio(current, revision);
+          }
+        }).catch(error => { if (revision === this.revision) this.options.error(error); });
+        return this.chain;
+      }
+    }
     this.selected = uid;
     const revision = ++this.revision;
     this.subscribing?.abort(new Error(t('rtc.switchedSource')));

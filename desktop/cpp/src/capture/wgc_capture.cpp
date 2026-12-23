@@ -238,8 +238,9 @@ bool WgcCapture::process_texture(ID3D11Texture2D* src, int in_w, int in_h, int64
   ID3D11Texture2D* deliver = src;
   bool is_nv12 = false;
 
-  bool need_vp = (cropped || in_w != out_w_ || in_h != out_h_ || prefer_nv12_);
-  if (need_vp && ensure_video_processor(in_w, in_h, prefer_nv12_)) {
+  bool use_nv12 = prefer_nv12_ && !readback_enabled_.load();
+  bool need_vp = (cropped || in_w != out_w_ || in_h != out_h_ || use_nv12);
+  if (need_vp && ensure_video_processor(in_w, in_h, use_nv12)) {
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
     ivd.FourCC = 0;
     ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;

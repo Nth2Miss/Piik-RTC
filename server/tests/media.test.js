@@ -41,6 +41,40 @@ test('重复选择当前成员和音轨更新不重建健康的视频订阅', as
   await controller.select(1);
   assert.equal(log.at(-1), 'stop:a1');
 });
+test('视频订阅进行中到达音频发布时，不中断视频订阅也不触发竞态退订', async () => {
+  let finishVideo;
+  const videoGate = new Promise(resolve => { finishVideo = resolve; });
+  const log = [];
+  const users = [{ uid: 1, hasVideo: true, hasAudio: false, publicationRevision: 1, videoTrack: track('v1', log), audioTrack: track('a1', log) }];
+  const controller = new SourceController({
+    client: {
+      subscribe: async (user, type, signal) => {
+        log.push(`subscribe:${user.uid}:${type}`);
+        if (type === 'video') {
+          signal?.addEventListener('abort', () => log.push(`abort:${user.uid}:${type}`), { once: true });
+          await videoGate;
+        }
+      },
+      unsubscribe: async user => { log.push(`unsubscribe:${user.uid}`); },
+    },
+    remote: uid => users.find(u => u.uid === uid),
+    video: t => t.play(),
+    empty: () => log.push('empty'),
+    error: e => { throw e; },
+  });
+  const first = controller.select(1);
+  await new Promise(resolve => setImmediate(resolve));
+  users[0].hasAudio = true;
+  const second = controller.select(1);
+  finishVideo();
+  await Promise.all([first, second]);
+  assert.equal(log.filter(item => item === 'subscribe:1:video').length, 1);
+  assert.equal(log.filter(item => item === 'subscribe:1:audio').length, 1);
+  assert.equal(log.includes('abort:1:video'), false);
+  assert.equal(log.includes('unsubscribe:1'), false);
+  assert.ok(log.includes('play:v1'));
+  assert.ok(log.includes('play:a1'));
+});
 test('均衡在高低帧率都保留用户选择，不强制改成流畅或清晰优先', () => {
   assert.equal(videoOptimization({...defaults,optimization:'balanced',fps:60}), 'balanced');
   assert.equal(videoContentHint({...defaults,optimization:'balanced',fps:60}), '');
