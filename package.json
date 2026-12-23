@@ -8,6 +8,7 @@
   "scripts": {
     "dev": "node server/index.js",
     "build": "tsc --noEmit && vite build",
+    "build:slim": "node scripts/build-slim.mjs",
     "start": "node server/index.js --production",
     "test": "node --test server/tests/*.test.js",
     "i18n:gen": "node scripts/gen-i18n.mjs",
