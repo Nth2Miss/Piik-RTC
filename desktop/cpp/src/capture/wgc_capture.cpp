@@ -1,5 +1,6 @@
 #include "wgc_capture.hpp"
 #include <windows.h>
+#include <dwmapi.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <windows.graphics.capture.interop.h>
@@ -30,6 +31,57 @@ struct WinRtState {
 
 int even_dim(int v) {
   return std::max(2, v - (v % 2));
+}
+
+// Crops WGC window captures down to the window's client area so off-screen
+// Win32 title bars / non-client borders on borderless fullscreen games are excluded.
+RECT compute_client_crop(HWND hwnd, int tex_w, int tex_h) {
+  RECT full{0, 0, tex_w, tex_h};
+  if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd) || tex_w <= 1 || tex_h <= 1) return full;
+
+  RECT client_rect{};
+  if (!GetClientRect(hwnd, &client_rect)) return full;
+  if (client_rect.right - client_rect.left <= 1 || client_rect.bottom - client_rect.top <= 1) return full;
+
+  RECT dwm_rect{};
+  bool has_dwm = SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &dwm_rect, sizeof(dwm_rect)));
+  RECT win_rect{};
+  bool has_win = GetWindowRect(hwnd, &win_rect) != FALSE;
+  if (!has_dwm && !has_win) return full;
+
+  RECT outer_rect = has_dwm ? dwm_rect : win_rect;
+  if (has_dwm && has_win) {
+    int dwm_err = std::abs((dwm_rect.right - dwm_rect.left) - tex_w) +
+                  std::abs((dwm_rect.bottom - dwm_rect.top) - tex_h);
+    int win_err = std::abs((win_rect.right - win_rect.left) - tex_w) +
+                  std::abs((win_rect.bottom - win_rect.top) - tex_h);
+    if (win_err + 2 < dwm_err) outer_rect = win_rect;
+  }
+
+  int ow = outer_rect.right - outer_rect.left;
+  int oh = outer_rect.bottom - outer_rect.top;
+  if (ow <= 1 || oh <= 1) return full;
+
+  POINT upper_left{client_rect.left, client_rect.top};
+  POINT lower_right{client_rect.right, client_rect.bottom};
+  if (!ClientToScreen(hwnd, &upper_left) || !ClientToScreen(hwnd, &lower_right)) return full;
+  if (lower_right.x <= upper_left.x || lower_right.y <= upper_left.y) return full;
+
+  double sx = (std::abs(tex_w - ow) <= 2) ? 1.0 : static_cast<double>(tex_w) / static_cast<double>(ow);
+  double sy = (std::abs(tex_h - oh) <= 2) ? 1.0 : static_cast<double>(tex_h) / static_cast<double>(oh);
+
+  int left = static_cast<int>(std::lround((upper_left.x - outer_rect.left) * sx));
+  int top = static_cast<int>(std::lround((upper_left.y - outer_rect.top) * sy));
+  int right = static_cast<int>(std::lround((lower_right.x - outer_rect.left) * sx));
+  int bottom = static_cast<int>(std::lround((lower_right.y - outer_rect.top) * sy));
+
+  left = std::clamp(left, 0, tex_w - 2);
+  top = std::clamp(top, 0, tex_h - 2);
+  right = std::clamp(right, left + 2, tex_w);
+  bottom = std::clamp(bottom, top + 2, tex_h);
+
+  if (right - left < 16 || bottom - top < 16) return full;
+  return RECT{left, top, right, bottom};
 }
 
 winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice wrap_d3d_device(ID3D11Device* device) {
@@ -178,10 +230,15 @@ bool WgcCapture::process_texture(ID3D11Texture2D* src, int in_w, int in_h, int64
   std::lock_guard<std::mutex> lock(d3d_gate_);
   if (!running_.load()) return false;
 
+  RECT src_rc = target_hwnd_ ? compute_client_crop(target_hwnd_, in_w, in_h) : RECT{0, 0, in_w, in_h};
+  int crop_w = src_rc.right - src_rc.left;
+  int crop_h = src_rc.bottom - src_rc.top;
+  bool cropped = (src_rc.left != 0 || src_rc.top != 0 || src_rc.right != in_w || src_rc.bottom != in_h);
+
   ID3D11Texture2D* deliver = src;
   bool is_nv12 = false;
 
-  bool need_vp = (in_w != out_w_ || in_h != out_h_ || prefer_nv12_);
+  bool need_vp = (cropped || in_w != out_w_ || in_h != out_h_ || prefer_nv12_);
   if (need_vp && ensure_video_processor(in_w, in_h, prefer_nv12_)) {
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
     ivd.FourCC = 0;
@@ -203,7 +260,6 @@ bool WgcCapture::process_texture(ID3D11Texture2D* src, int in_w, int in_h, int64
       }
     }
     if (in_view) {
-      RECT src_rc{0, 0, in_w, in_h};
       RECT dst_rc{0, 0, out_w_, out_h_};
       video_context_->VideoProcessorSetStreamSourceRect(vp_.Get(), 0, TRUE, &src_rc);
       video_context_->VideoProcessorSetStreamDestRect(vp_.Get(), 0, TRUE, &dst_rc);
@@ -215,7 +271,7 @@ bool WgcCapture::process_texture(ID3D11Texture2D* src, int in_w, int in_h, int64
         is_nv12 = out_is_nv12_;
       }
     }
-  } else if (in_w == out_w_ && in_h == out_h_) {
+  } else if (crop_w == out_w_ && crop_h == out_h_) {
     // Copy into our own reusable GPU texture so WGC frame pool can be released immediately
     if (!out_tex_) {
       D3D11_TEXTURE2D_DESC td{};
@@ -231,7 +287,18 @@ bool WgcCapture::process_texture(ID3D11Texture2D* src, int in_w, int in_h, int64
       out_is_nv12_ = false;
     }
     if (out_tex_) {
-      context_->CopyResource(out_tex_.Get(), src);
+      if (cropped) {
+        D3D11_BOX box{};
+        box.left = static_cast<UINT>(src_rc.left);
+        box.top = static_cast<UINT>(src_rc.top);
+        box.right = static_cast<UINT>(src_rc.right);
+        box.bottom = static_cast<UINT>(src_rc.bottom);
+        box.front = 0;
+        box.back = 1;
+        context_->CopySubresourceRegion(out_tex_.Get(), 0, 0, 0, 0, src, 0, &box);
+      } else {
+        context_->CopyResource(out_tex_.Get(), src);
+      }
       deliver = out_tex_.Get();
       is_nv12 = false;
     }
@@ -358,14 +425,19 @@ bool WgcCapture::start(const CaptureSelection& selection,
       return false;
     }
 
+    RECT init_crop = target_hwnd_ ? compute_client_crop(target_hwnd_, state->pool_size.Width, state->pool_size.Height)
+                                  : RECT{0, 0, state->pool_size.Width, state->pool_size.Height};
+    int src_w = std::max(2L, init_crop.right - init_crop.left);
+    int src_h = std::max(2L, init_crop.bottom - init_crop.top);
+
     if (target_w <= 0 || target_h <= 0) {
-      out_w_ = even_dim(state->pool_size.Width);
-      out_h_ = even_dim(state->pool_size.Height);
+      out_w_ = even_dim(src_w);
+      out_h_ = even_dim(src_h);
     } else {
-      double scale = std::min({1.0, static_cast<double>(target_w) / state->pool_size.Width,
-                               static_cast<double>(target_h) / state->pool_size.Height});
-      out_w_ = even_dim(static_cast<int>(std::round(state->pool_size.Width * scale)));
-      out_h_ = even_dim(static_cast<int>(std::round(state->pool_size.Height * scale)));
+      double scale = std::min({1.0, static_cast<double>(target_w) / src_w,
+                               static_cast<double>(target_h) / src_h});
+      out_w_ = even_dim(static_cast<int>(std::round(src_w * scale)));
+      out_h_ = even_dim(static_cast<int>(std::round(src_h * scale)));
     }
 
     state->frame_pool = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
@@ -417,7 +489,10 @@ bool WgcCapture::start(const CaptureSelection& selection,
 
     state->session.StartCapture();
     idle_thread_ = std::thread(&WgcCapture::idle_loop, this);
-    util::log_write("WGC started: " + std::to_string(out_w_) + "x" + std::to_string(out_h_) +
+    util::log_write("WGC started: pool=" + std::to_string(state->pool_size.Width) + "x" + std::to_string(state->pool_size.Height) +
+                    " crop=" + std::to_string(init_crop.left) + "," + std::to_string(init_crop.top) + "," +
+                    std::to_string(init_crop.right) + "," + std::to_string(init_crop.bottom) +
+                    " out=" + std::to_string(out_w_) + "x" + std::to_string(out_h_) +
                     " fps=" + std::to_string(fps_) + (prefer_nv12_ ? " prefer=NV12" : " prefer=BGRA"));
     return true;
   } catch (const winrt::hresult_error& e) {

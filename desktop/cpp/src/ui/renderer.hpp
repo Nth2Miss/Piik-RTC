@@ -5,6 +5,7 @@
 #include <dcomp.h>
 #include <dwrite.h>
 #include <wrl/client.h>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -40,7 +41,7 @@ class Renderer {
   void upload_local_bgra(const uint8_t* data, int stride, int width, int height);
   void update_local_texture(ID3D11Texture2D* tex, int width, int height, bool is_nv12 = false);
   void clear_video();
-  bool has_video() const { return has_video_; }
+  bool has_video() const { return has_video_.load(std::memory_order_acquire); }
   // Draws video directly with D3D11 shader inside the given DIP rectangle (call before D2D overlay controls)
   void draw_video(const D2D1_RECT_F& rect, const std::string& fit, float radius);
 
@@ -131,7 +132,7 @@ class Renderer {
   Microsoft::WRL::ComPtr<ID3D11BlendState> blend_;
 
   std::mutex video_gate_;
-  bool has_video_ = false;
+  std::atomic<bool> has_video_{false};
   int video_mode_ = 0;  // 0=BGRA, 1=I420, 2=NV12
   int video_w_ = 0;
   int video_h_ = 0;

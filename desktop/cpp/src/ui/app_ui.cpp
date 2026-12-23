@@ -403,13 +403,14 @@ void AppUI::load_demo_view(const std::string& view_name) {
     config_.server_url = "https://share.nth2miss.cn";
     my_uid_ = 2;
     selected_uid_ = 1;
+    selected_uid_atomic_.store(1, std::memory_order_release);
     rtc_connected_ = (view_name != "room-connecting");
     rtc_connecting_ = (view_name == "room-connecting");
     sharing_ = (view_name == "room-sharing");
     invite_popover_open_ = (view_name == "room-invite");
     participants_.clear();
-    participants_.push_back({1, "work", true, true, true, "s1"});
-    participants_.push_back({2, "此恨绵绵无绝期", sharing_, false, sharing_, sharing_ ? "s2" : ""});
+    participants_.push_back({1, "work", true, true, true, true, "s1"});
+    participants_.push_back({2, "此恨绵绵无绝期", sharing_, false, sharing_, false, sharing_ ? "s2" : ""});
     view_ = View::Room;
   } else if (view_name == "settings" || view_name == "settings-dark" || view_name == "settings-hd" ||
              view_name == "settings-expanded" || view_name == "settings-sound") {
@@ -782,9 +783,36 @@ void AppUI::tick() {
 
   // Keep animations alive when springs are moving, living pawns are visible, connecting, or video playing
   if (any_anim_active_ || view_ == View::Room || rtc_connecting_ || sources_loading_ ||
-      (!active_remote_stream_.empty() && !paused_) ||
-      (sharing_ && selected_uid_ == my_uid_ && !paused_)) {
+      (has_active_remote_stream() && !paused_.load(std::memory_order_acquire)) ||
+      (sharing_ && selected_uid_ == my_uid_ && !paused_.load(std::memory_order_acquire))) {
     mark_dirty();
+  }
+
+  // Ensure remote first frame appears promptly without requiring a manual sofa switch:
+  // ask for IDR keyframes after subscription settles, and auto-resubscribe if still blank.
+  if (view_ == View::Room && !subscribed_video_stream_.empty() && !paused_.load(std::memory_order_acquire)) {
+    if (renderer_.has_video()) {
+      video_resub_attempts_ = 0;
+      video_keyframe_retries_ = 0;
+    } else if (auto* rtc = active_rtc(); rtc && rtc->is_joined() && video_sub_started_ms_ > 0) {
+      int64_t elapsed = now - video_sub_started_ms_;
+      int64_t kf_wait = (video_keyframe_retries_ == 0) ? 250 : 650;
+      if (video_keyframe_retries_ < 3 && now - last_keyframe_req_ms_ >= kf_wait) {
+        rtc->request_key_frame(subscribed_video_stream_);
+        last_keyframe_req_ms_ = now;
+        video_keyframe_retries_++;
+      } else if (video_resub_attempts_ < 2 && elapsed >= (video_resub_attempts_ == 0 ? 3200 : 7000)) {
+        std::string s = subscribed_video_stream_;
+        video_resub_attempts_++;
+        video_keyframe_retries_ = 0;
+        last_keyframe_req_ms_ = now;
+        util::log_write("Viewer auto-resubscribing for missing first frame: " + s + " attempt=" + std::to_string(video_resub_attempts_));
+        rtc->subscribe_video(s, false);
+        if (rtc->subscribe_video(s, true)) {
+          rtc->request_key_frame(s);
+        }
+      }
+    }
   }
 
   // Periodic system resource sampling (CPU & RAM)
@@ -1091,7 +1119,12 @@ void AppUI::start_room_rtc(const std::string& app_id, const std::string& token) 
   rtc::RtcCallbacks cb;
   cb.on_connection = [this](const std::string& st) {
     post_ui([this, st] {
-      if (st == "CONNECTED") { rtc_connected_ = true; rtc_connecting_ = false; rtc_state_ = piik::t("conn.connected"); }
+      if (st == "CONNECTED") {
+        rtc_connected_ = true;
+        rtc_connecting_ = false;
+        rtc_state_ = piik::t("conn.connected");
+        sync_remote_subscription();
+      }
       else if (st == "RECONNECTING") { rtc_connected_ = false; rtc_connecting_ = true; rtc_state_ = piik::t("conn.reconnecting"); }
       else if (st == "FAILED") { rtc_connected_ = false; rtc_connecting_ = false; rtc_state_ = piik::t("conn.connectionFailedSimple"); }
       else { rtc_connected_ = false; rtc_connecting_ = false; rtc_state_ = piik::t("conn.disconnected"); }
@@ -1105,23 +1138,49 @@ void AppUI::start_room_rtc(const std::string& app_id, const std::string& token) 
       Participant* found = nullptr;
       for (auto& p : participants_) if (p.uid == uid) { found = &p; break; }
       if (!found) {
-        participants_.push_back({uid, piik::t("room.memberFallback", {{"uid", std::to_string(uid)}}), published && is_video, false, published && is_video, stream_id});
+        participants_.push_back({uid, piik::t("room.memberFallback", {{"uid", std::to_string(uid)}}), published && is_video, false, published && is_video, published && !is_video, published ? stream_id : ""});
         found = &participants_.back();
       }
       if (is_video) {
         found->has_video = published;
         found->sharing = published;
         if (published) found->stream_id = stream_id;
-        if (published && selected_uid_ == 0) {
+      } else {
+        found->has_audio = published;
+        if (published && found->stream_id.empty()) found->stream_id = stream_id;
+      }
+      if (!found->has_video && !found->has_audio) {
+        found->stream_id.clear();
+      }
+      if (is_video) {
+        bool selected_has_video = false;
+        if (selected_uid_ == my_uid_) {
+          selected_has_video = sharing_;
+        } else if (selected_uid_ != 0) {
+          for (const auto& p : participants_) {
+            if (p.uid == selected_uid_) {
+              selected_has_video = p.has_video && !p.stream_id.empty();
+              break;
+            }
+          }
+        }
+        if (published && selected_uid_ == uid) {
+          sync_remote_subscription();
+        } else if (published && !selected_has_video) {
           select_participant(uid);
         } else if (!published && selected_uid_ == uid) {
           selected_uid_ = 0;
-          active_remote_stream_.clear();
+          selected_uid_atomic_.store(0, std::memory_order_release);
+          sync_remote_subscription();
           renderer_.clear_video();
           for (const auto& p : participants_) {
-            if (p.uid != my_uid_ && p.sharing && !p.stream_id.empty()) { select_participant(p.uid); break; }
+            if (p.uid != my_uid_ && p.has_video && !p.stream_id.empty()) { select_participant(p.uid); break; }
           }
+        } else if (selected_uid_ == uid) {
+          sync_remote_subscription();
         }
+      } else if (selected_uid_ == uid) {
+        sync_remote_subscription();
       }
       mark_dirty();
     });
@@ -1134,10 +1193,11 @@ void AppUI::start_room_rtc(const std::string& app_id, const std::string& token) 
                           participants_.end());
       if (was_sel) {
         selected_uid_ = 0;
-        active_remote_stream_.clear();
+        selected_uid_atomic_.store(0, std::memory_order_release);
+        sync_remote_subscription();
         renderer_.clear_video();
         for (const auto& p : participants_) {
-          if (p.uid != my_uid_ && p.sharing && !p.stream_id.empty()) { select_participant(p.uid); break; }
+          if (p.uid != my_uid_ && p.has_video && !p.stream_id.empty()) { select_participant(p.uid); break; }
         }
       }
       mark_dirty();
@@ -1155,11 +1215,18 @@ void AppUI::start_room_rtc(const std::string& app_id, const std::string& token) 
     post_ui([this, msg] { show_notice(msg, true); });
   };
   cb.on_remote_frame = [this](const RawFrameI420& frame) {
-    if (paused_ || frame.stream_id != active_remote_stream_) return;
+    if (shutting_down_.load() || paused_.load(std::memory_order_acquire) || !is_active_remote_stream(frame.stream_id)) return;
     renderer_.upload_remote_i420(frame);
     dirty_.store(true);
   };
 
+  subscribed_video_stream_.clear();
+  subscribed_audio_stream_.clear();
+  video_sub_started_ms_ = 0;
+  last_keyframe_req_ms_ = 0;
+  video_keyframe_retries_ = 0;
+  video_resub_attempts_ = 0;
+  set_active_remote_stream("");
   rtc_connecting_ = true;
   rtc_state_ = piik::t("setup.connecting");
   std::string err;
@@ -1169,7 +1236,7 @@ void AppUI::start_room_rtc(const std::string& app_id, const std::string& token) 
     rtc_state_ = piik::t("native.unavailableBadge");
     show_notice(err, true);
   }
-  rtc->set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
+  rtc->set_playback_volume(0);
 }
 
 void AppUI::join_room(const Room& room) {
@@ -1216,9 +1283,13 @@ void AppUI::join_room(const Room& room) {
       session_key_ = j["sessionKey"].str();
       my_uid_ = static_cast<uint32_t>(j["uid"].as_int64());
       selected_uid_ = 0;
+      selected_uid_atomic_.store(0, std::memory_order_release);
+      paused_.store(false, std::memory_order_release);
       participants_.clear();
-      participants_.push_back({my_uid_, config_.username, false, current_room_.is_owner, false, ""});
-      active_remote_stream_.clear();
+      participants_.push_back({my_uid_, config_.username, false, current_room_.is_owner, false, false, ""});
+      subscribed_video_stream_.clear();
+      subscribed_audio_stream_.clear();
+      set_active_remote_stream("");
       renderer_.clear_video();
       view_ = View::Room;
       focused_input_.clear();
@@ -1241,7 +1312,9 @@ void AppUI::join_room(const Room& room) {
                           for (const auto& old : participants_) {
                             if (old.uid == item.uid) {
                               item.has_video = old.has_video;
+                              item.has_audio = old.has_audio;
                               item.stream_id = old.stream_id;
+                              if (old.has_video) item.sharing = true;
                               break;
                             }
                           }
@@ -1253,11 +1326,16 @@ void AppUI::join_room(const Room& room) {
                           for (const auto& p : participants_) if (p.uid == selected_uid_) { still_here = true; break; }
                           if (!still_here) {
                             selected_uid_ = 0;
-                            active_remote_stream_.clear();
+                            selected_uid_atomic_.store(0, std::memory_order_release);
+                            sync_remote_subscription();
                             renderer_.clear_video();
                             for (const auto& p : participants_) {
-                              if (p.uid != my_uid_ && p.sharing && !p.stream_id.empty()) { select_participant(p.uid); break; }
+                              if (p.uid != my_uid_ && p.has_video && !p.stream_id.empty()) { select_participant(p.uid); break; }
                             }
+                          }
+                        } else {
+                          for (const auto& p : participants_) {
+                            if (p.uid != my_uid_ && p.has_video && !p.stream_id.empty()) { select_participant(p.uid); break; }
                           }
                         }
                         mark_dirty();
@@ -1331,12 +1409,20 @@ void AppUI::leave_room() {
   session_key_.clear();
   last_rtc_app_id_.clear();
   last_rtc_token_.clear();
-  active_remote_stream_.clear();
+  subscribed_video_stream_.clear();
+  subscribed_audio_stream_.clear();
+  video_sub_started_ms_ = 0;
+  last_keyframe_req_ms_ = 0;
+  video_keyframe_retries_ = 0;
+  video_resub_attempts_ = 0;
+  set_active_remote_stream("");
   renderer_.clear_video();
   participants_.clear();
   rtc_connected_ = false;
   rtc_connecting_ = false;
   selected_uid_ = 0;
+  selected_uid_atomic_.store(0, std::memory_order_release);
+  paused_.store(false, std::memory_order_release);
   view_ = View::Lobby;
   modal_ = Modal::None;
   invite_popover_open_ = false;
@@ -1441,14 +1527,14 @@ void AppUI::start_share(const CaptureSelection& sel) {
           wgc_->set_readback_enabled(true);
         }
         // Render local preview (both NV12 and BGRA) directly on GPU when visible and viewing self
-        if (!paused_ && selected_uid_ == my_uid_ && !IsIconic(hwnd_)) {
+        if (!paused_.load(std::memory_order_acquire) && selected_uid_atomic_.load(std::memory_order_acquire) == my_uid_ && !IsIconic(hwnd_)) {
           renderer_.update_local_texture(tex, w, h, is_nv12);
           dirty_.store(true);
         }
       },
       [this, rtc](const uint8_t* data, int stride, int w, int h, int64_t ts_us) {
         rtc->push_bgra_frame(data, stride, w, h, ts_us);
-        if (!paused_ && selected_uid_ == my_uid_ && !IsIconic(hwnd_)) {
+        if (!paused_.load(std::memory_order_acquire) && selected_uid_atomic_.load(std::memory_order_acquire) == my_uid_ && !IsIconic(hwnd_)) {
           renderer_.upload_local_bgra(data, stride, w, h);
           dirty_.store(true);
         }
@@ -1493,7 +1579,21 @@ void AppUI::start_share(const CaptureSelection& sel) {
   }
 
   sharing_ = true;
-  if (selected_uid_ == 0) selected_uid_ = my_uid_;
+  bool selected_remote_has_video = false;
+  if (selected_uid_ != 0 && selected_uid_ != my_uid_) {
+    for (const auto& p : participants_) {
+      if (p.uid == selected_uid_) {
+        selected_remote_has_video = p.has_video && !p.stream_id.empty();
+        break;
+      }
+    }
+  }
+  if (!selected_remote_has_video) {
+    selected_uid_ = my_uid_;
+    selected_uid_atomic_.store(my_uid_, std::memory_order_release);
+    paused_.store(false, std::memory_order_release);
+    sync_remote_subscription();
+  }
   send_presence();
   modal_ = Modal::None;
   // Release picker thumbnails while sharing to keep RAM low during gameplay
@@ -1513,6 +1613,7 @@ void AppUI::stop_share() {
     sharing_ = false;
     if (selected_uid_ == my_uid_) {
       selected_uid_ = 0;
+      selected_uid_atomic_.store(0, std::memory_order_release);
       renderer_.clear_video();
     }
     send_presence();
@@ -1520,33 +1621,85 @@ void AppUI::stop_share() {
   }
 }
 
-void AppUI::select_participant(uint32_t uid) {
-  if (selected_uid_ == uid) return;
+void AppUI::set_active_remote_stream(const std::string& stream_id) {
+  std::lock_guard<std::mutex> lock(remote_stream_gate_);
+  active_remote_stream_ = stream_id;
+}
+
+bool AppUI::is_active_remote_stream(const std::string& stream_id) const {
+  std::lock_guard<std::mutex> lock(remote_stream_gate_);
+  return !active_remote_stream_.empty() && active_remote_stream_ == stream_id;
+}
+
+bool AppUI::has_active_remote_stream() const {
+  std::lock_guard<std::mutex> lock(remote_stream_gate_);
+  return !active_remote_stream_.empty();
+}
+
+void AppUI::sync_remote_subscription() {
   rtc::IRtcProvider* rtc = active_rtc();
-  if (!active_remote_stream_.empty()) {
-    if (rtc) {
-      rtc->subscribe_video(active_remote_stream_, false);
-      rtc->subscribe_audio(active_remote_stream_, false);
-    }
-    active_remote_stream_.clear();
-  }
-  selected_uid_ = uid;
-  paused_ = false;
-  if (rtc) rtc->set_playback_volume(config_.prefs.muted ? 0 : config_.prefs.volume);
-  renderer_.clear_video();
-  if (uid != my_uid_) {
+  const Participant* target = nullptr;
+  if (selected_uid_ != 0 && selected_uid_ != my_uid_) {
     for (const auto& p : participants_) {
-      if (p.uid == uid && !p.stream_id.empty()) {
-        active_remote_stream_ = p.stream_id;
-        if (rtc) {
-          rtc->subscribe_video(p.stream_id, true);
-          rtc->subscribe_audio(p.stream_id, true);
-          rtc->request_key_frame(p.stream_id);
-        }
+      if (p.uid == selected_uid_) {
+        target = &p;
         break;
       }
     }
   }
+
+  const bool is_paused = paused_.load(std::memory_order_acquire);
+  const std::string want_video = (target && target->has_video && !target->stream_id.empty()) ? target->stream_id : "";
+  const std::string want_audio =
+      (target && target->has_audio && !target->stream_id.empty() && !is_paused && !config_.prefs.muted) ? target->stream_id : "";
+
+  set_active_remote_stream(want_video);
+
+  if (subscribed_video_stream_ != want_video) {
+    if (!subscribed_video_stream_.empty() && rtc) {
+      rtc->subscribe_video(subscribed_video_stream_, false);
+    }
+    subscribed_video_stream_.clear();
+    video_sub_started_ms_ = 0;
+    last_keyframe_req_ms_ = 0;
+    video_keyframe_retries_ = 0;
+    video_resub_attempts_ = 0;
+    renderer_.clear_video();
+    if (!want_video.empty() && rtc) {
+      if (rtc->subscribe_video(want_video, true)) {
+        subscribed_video_stream_ = want_video;
+        video_sub_started_ms_ = util::now_ms();
+        last_keyframe_req_ms_ = video_sub_started_ms_;
+        rtc->request_key_frame(want_video);
+      }
+    }
+  }
+
+  if (subscribed_audio_stream_ != want_audio) {
+    if (!subscribed_audio_stream_.empty() && rtc) {
+      rtc->subscribe_audio(subscribed_audio_stream_, false);
+    }
+    subscribed_audio_stream_.clear();
+    if (!want_audio.empty() && rtc) {
+      if (rtc->subscribe_audio(want_audio, true)) {
+        subscribed_audio_stream_ = want_audio;
+      }
+    }
+  }
+
+  if (rtc) {
+    int vol = (subscribed_audio_stream_.empty() || is_paused || config_.prefs.muted) ? 0 : config_.prefs.volume;
+    rtc->set_playback_volume(vol);
+  }
+}
+
+void AppUI::select_participant(uint32_t uid) {
+  if (selected_uid_ == uid) return;
+  selected_uid_ = uid;
+  selected_uid_atomic_.store(uid, std::memory_order_release);
+  paused_.store(false, std::memory_order_release);
+  renderer_.clear_video();
+  sync_remote_subscription();
   send_presence();
   mark_dirty();
 }
@@ -3436,11 +3589,12 @@ void AppUI::draw_room() {
       renderer_.draw_video(screen, config_.prefs.fit, 0.0f);
     } else {
       float sx = W * 0.5f, sy = H * 0.5f;
-      renderer_.draw_icon(rtc_connecting_ ? Icon::Loader : Icon::Tv, sx, sy - 16, 48, hex(0x91A6C4), 2.0f, anim_time_ * 4.0f);
+      bool loading_stream = rtc_connecting_ || !subscribed_video_stream_.empty();
+      renderer_.draw_icon(loading_stream ? Icon::Loader : Icon::Tv, sx, sy - 16, 48, hex(0x91A6C4), 2.0f, anim_time_ * 4.0f);
       std::string target_name;
       for (const auto& p : participants_) if (p.uid == selected_uid_) { target_name = p.name; break; }
-      std::string msg = rtc_connecting_ ? piik::t("room.connectingMedia")
-                                        : (!target_name.empty() ? piik::t("room.memberNotSharing", {{"name", target_name}}) : piik::t("room.waitingAnyone"));
+      std::string msg = loading_stream ? piik::t("room.connectingMedia")
+                                       : (!target_name.empty() ? piik::t("room.memberNotSharing", {{"name", target_name}}) : piik::t("room.waitingAnyone"));
       renderer_.draw_text(msg, D2D1::RectF(20, sy + 20, W - 20, sy + 48), hex(0xC7D4E6), 15.0f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Center);
     }
     D2D1_RECT_F pb{0.0f, H - 56.0f, W, H};
@@ -3473,20 +3627,24 @@ void AppUI::draw_room() {
     bx -= 8.0f;
     draw_slider(D2D1::RectF(bx - 68, pby + 6, bx, pby + 26), config_.prefs.volume, 0, 100, [this](int v) {
       config_.prefs.volume = v;
-      if (auto* rtc = active_rtc()) rtc->set_playback_volume((paused_ || config_.prefs.muted) ? 0 : v);
+      if (auto* rtc = active_rtc()) rtc->set_playback_volume((subscribed_audio_stream_.empty() || paused_.load(std::memory_order_acquire) || config_.prefs.muted) ? 0 : v);
       config_.save();
       mark_dirty();
     }, true);
     bx -= 76.0f;
     pbtn(config_.prefs.muted ? Icon::SpeakerOff : Icon::Speaker, config_.prefs.muted, false, [this] {
       config_.prefs.muted = !config_.prefs.muted;
-      if (auto* rtc = active_rtc()) rtc->set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
+      sync_remote_subscription();
       config_.save();
       mark_dirty();
     });
-    pbtn(paused_ ? Icon::Play : Icon::Pause, paused_, !renderer_.has_video(), [this] {
-      paused_ = !paused_;
-      if (auto* rtc = active_rtc()) rtc->set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
+    pbtn(paused_.load(std::memory_order_acquire) ? Icon::Play : Icon::Pause, paused_.load(std::memory_order_acquire), !renderer_.has_video(), [this] {
+      bool next = !paused_.load(std::memory_order_acquire);
+      paused_.store(next, std::memory_order_release);
+      sync_remote_subscription();
+      if (!next && !subscribed_video_stream_.empty()) {
+        if (auto* rtc = active_rtc()) rtc->request_key_frame(subscribed_video_stream_);
+      }
       mark_dirty();
     });
     return;
@@ -3570,15 +3728,16 @@ void AppUI::draw_room() {
     float sy = (screen.top + screen.bottom) * 0.5f - 14.0f;
     float comic_w = std::min(300.0f, tv_w * 0.58f);
     float comic_h = comic_w * 96.0f / 320.0f;
+    bool loading_stream = rtc_connecting_ || !subscribed_video_stream_.empty();
     if (tv_h >= 210.0f) {
-      renderer_.draw_stage_comic(sx, sy - 22.0f, comic_w, rtc_connecting_, anim_time_);
+      renderer_.draw_stage_comic(sx, sy - 22.0f, comic_w, loading_stream, anim_time_);
     } else {
       comic_h = 0.0f;
     }
     std::string target_name;
     for (const auto& p : participants_) if (p.uid == selected_uid_) { target_name = p.name; break; }
-    std::string msg = rtc_connecting_ ? piik::t("room.connectingMedia")
-                                      : (!target_name.empty() ? piik::t("room.memberNotSharing", {{"name", target_name}}) : piik::t("room.waitingAnyone"));
+    std::string msg = loading_stream ? piik::t("room.connectingMedia")
+                                     : (!target_name.empty() ? piik::t("room.memberNotSharing", {{"name", target_name}}) : piik::t("room.waitingAnyone"));
     float mtw = renderer_.measure_text_width(msg, 14.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     float row_y = sy - 22.0f + comic_h * 0.5f + 28.0f;
     if (tv_h < 210.0f) row_y = sy + 6.0f;
@@ -3586,7 +3745,7 @@ void AppUI::draw_room() {
     float rx0 = sx - row_w * 0.5f;
     renderer_.draw_circle(rx0 + 20.0f, row_y, 20.0f, hex(0xFFFFFF, 0.07f));
     renderer_.stroke_circle(rx0 + 20.0f, row_y, 20.0f, hex(0xDFE8F2), 2.5f);
-    renderer_.draw_icon(rtc_connecting_ ? Icon::Loader : Icon::Tv, rx0 + 20.0f, row_y, 19.0f, hex(0xFFFFFF), 2.0f, anim_time_ * 4.5f);
+    renderer_.draw_icon(loading_stream ? Icon::Loader : Icon::Tv, rx0 + 20.0f, row_y, 19.0f, hex(0xFFFFFF), 2.0f, anim_time_ * 4.5f);
     renderer_.draw_text(msg, D2D1::RectF(rx0 + 50.0f, row_y - 14.0f, rx0 + 50.0f + mtw + 8.0f, row_y + 14.0f), hex(0xDFE8F2), 14.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, TextAlign::Left);
   }
 
@@ -3651,7 +3810,7 @@ void AppUI::draw_room() {
     float vol_w = tight_pb ? 40.0f : 68.0f;
     draw_slider(D2D1::RectF(bx - vol_w, pby + 6, bx, pby + btn_sz - 6), config_.prefs.volume, 0, 100, [this](int v) {
       config_.prefs.volume = v;
-      if (auto* rtc = active_rtc()) rtc->set_playback_volume((paused_ || config_.prefs.muted) ? 0 : v);
+      if (auto* rtc = active_rtc()) rtc->set_playback_volume((subscribed_audio_stream_.empty() || paused_.load(std::memory_order_acquire) || config_.prefs.muted) ? 0 : v);
       config_.save();
       mark_dirty();
     }, true);
@@ -3659,13 +3818,17 @@ void AppUI::draw_room() {
   }
   pbtn(config_.prefs.muted ? Icon::SpeakerOff : Icon::Speaker, config_.prefs.muted, false, config_.prefs.muted ? piik::t("room.unmute") : piik::t("room.mute"), [this] {
     config_.prefs.muted = !config_.prefs.muted;
-    if (auto* rtc = active_rtc()) rtc->set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
+    sync_remote_subscription();
     config_.save();
     mark_dirty();
   });
-  pbtn(paused_ ? Icon::Play : Icon::Pause, paused_, !renderer_.has_video(), paused_ ? piik::t("room.play") : piik::t("room.pauseLocal"), [this] {
-    paused_ = !paused_;
-    if (auto* rtc = active_rtc()) rtc->set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
+  pbtn(paused_.load(std::memory_order_acquire) ? Icon::Play : Icon::Pause, paused_.load(std::memory_order_acquire), !renderer_.has_video(), paused_.load(std::memory_order_acquire) ? piik::t("room.play") : piik::t("room.pauseLocal"), [this] {
+    bool next = !paused_.load(std::memory_order_acquire);
+    paused_.store(next, std::memory_order_release);
+    sync_remote_subscription();
+    if (!next && !subscribed_video_stream_.empty()) {
+      if (auto* rtc = active_rtc()) rtc->request_key_frame(subscribed_video_stream_);
+    }
     mark_dirty();
   });
 
@@ -4183,7 +4346,7 @@ void AppUI::draw_modal_settings() {
     draw_slider(D2D1::RectF(px + 30.0f, y + 2.0f, pr - 76.0f, y + 30.0f), draft_prefs_.volume, 0, 100, [this](int v) {
       draft_prefs_.volume = v;
       config_.prefs.volume = v;
-      if (auto* rtc = active_rtc()) rtc->set_playback_volume((paused_ || draft_prefs_.muted) ? 0 : v);
+      if (auto* rtc = active_rtc()) rtc->set_playback_volume((subscribed_audio_stream_.empty() || paused_.load(std::memory_order_acquire) || draft_prefs_.muted) ? 0 : v);
       mark_dirty();
     }, false);
     renderer_.draw_text(std::to_string(draft_prefs_.volume) + "%", D2D1::RectF(pr - 66.0f, y, pr, y + 32.0f), t.ink, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, TextAlign::Right, true, true, true);
@@ -4192,7 +4355,7 @@ void AppUI::draw_modal_settings() {
     draw_switch_item(D2D1::RectF(px, y, pr, y + 36), piik::t("settings.mutePlayback"), draft_prefs_.muted, [this] {
       draft_prefs_.muted = !draft_prefs_.muted;
       config_.prefs.muted = draft_prefs_.muted;
-      if (auto* rtc = active_rtc()) rtc->set_playback_volume((paused_ || draft_prefs_.muted) ? 0 : draft_prefs_.volume);
+      sync_remote_subscription();
       mark_dirty();
     });
   }
@@ -4211,7 +4374,7 @@ void AppUI::draw_modal_settings() {
     config_.prefs.volume = draft_prefs_.volume;
     config_.prefs.muted = draft_prefs_.muted;
     config_.prefs.fit = draft_prefs_.fit;
-    if (auto* rtc = active_rtc()) rtc->set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
+    sync_remote_subscription();
     config_.save();
     mark_dirty();
   }, true);
@@ -4219,7 +4382,7 @@ void AppUI::draw_modal_settings() {
   draw_button(D2D1::RectF(pr - 118, card.bottom - 58, pr, card.bottom - 14), piik::t("common.saveSettings"), Icon::Check, true, false, false, false, [this] {
     config_.prefs = draft_prefs_;
     config_.save();
-    if (auto* rtc = active_rtc()) rtc->set_playback_volume((paused_ || config_.prefs.muted) ? 0 : config_.prefs.volume);
+    sync_remote_subscription();
     modal_ = Modal::None;
     mark_dirty();
   }, true);

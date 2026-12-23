@@ -182,6 +182,7 @@ struct Participant {
   bool sharing = false;
   bool is_owner = false;
   bool has_video = false;
+  bool has_audio = false;
   std::string stream_id;
 };
 

@@ -318,7 +318,7 @@ void Renderer::upload_remote_i420(const RawFrameI420& frame) {
   video_mode_ = 1;
   video_w_ = frame.width;
   video_h_ = frame.height;
-  has_video_ = frame.width > 0 && frame.height > 0;
+  has_video_.store(frame.width > 0 && frame.height > 0, std::memory_order_release);
 }
 
 void Renderer::upload_local_bgra(const uint8_t* data, int stride, int width, int height) {
@@ -343,7 +343,7 @@ void Renderer::upload_local_bgra(const uint8_t* data, int stride, int width, int
   video_mode_ = 0;
   video_w_ = width;
   video_h_ = height;
-  has_video_ = true;
+  has_video_.store(true, std::memory_order_release);
 }
 
 void Renderer::update_local_texture(ID3D11Texture2D* tex, int width, int height, bool is_nv12) {
@@ -387,7 +387,7 @@ void Renderer::update_local_texture(ID3D11Texture2D* tex, int width, int height,
     video_mode_ = 2;
     video_w_ = width;
     video_h_ = height;
-    has_video_ = true;
+    has_video_.store(true, std::memory_order_release);
     return;
   }
   if (src_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && src_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) return;
@@ -410,19 +410,19 @@ void Renderer::update_local_texture(ID3D11Texture2D* tex, int width, int height,
   video_mode_ = 0;
   video_w_ = width;
   video_h_ = height;
-  has_video_ = true;
+  has_video_.store(true, std::memory_order_release);
 }
 
 void Renderer::clear_video() {
   std::lock_guard<std::mutex> lock(video_gate_);
-  has_video_ = false;
+  has_video_.store(false, std::memory_order_release);
   has_pending_i420_ = false;
   video_w_ = video_h_ = 0;
 }
 
 void Renderer::draw_video(const D2D1_RECT_F& rect, const std::string& fit, float radius) {
   std::lock_guard<std::mutex> lock(video_gate_);
-  if (!has_video_ || !vs_ || !rtv_) return;
+  if (!has_video_.load(std::memory_order_relaxed) || !vs_ || !rtv_) return;
 
   if (has_pending_i420_) {
     has_pending_i420_ = false;

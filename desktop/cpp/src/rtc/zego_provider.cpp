@@ -28,6 +28,7 @@ using namespace ZEGO::EXPRESS;
 struct ZegoImpl final : public IZegoEventHandler, public IZegoCustomVideoRenderHandler {
   IZegoExpressEngine* engine = nullptr;
   RtcCallbacks callbacks;
+  std::atomic<bool> leaving{false};
   std::string room_id;
   uint32_t my_uid = 0;
   std::string publish_stream_id;
@@ -227,7 +228,7 @@ struct ZegoImpl final : public IZegoEventHandler, public IZegoCustomVideoRenderH
   }
 
   void onRemoteVideoFrameRawData(unsigned char** data, unsigned int*, ZegoVideoFrameParam param, const std::string& streamID) override {
-    if (!callbacks.on_remote_frame || !data || !data[0]) return;
+    if (leaving.load(std::memory_order_acquire) || !callbacks.on_remote_frame || !data || !data[0]) return;
     if (param.width <= 0 || param.height <= 0) return;
     int w = param.width, h = param.height;
     int cw = (w + 1) / 2, ch = (h + 1) / 2;
@@ -413,6 +414,7 @@ void ZegoProvider::leave() {
   publishing_audio_.store(false);
 
   if (impl) {
+    impl->leaving.store(true, std::memory_order_release);
     {
       std::lock_guard<std::mutex> lk(impl->state_gate);
       impl->encoder_path_ptr = nullptr;
@@ -422,7 +424,6 @@ void ZegoProvider::leave() {
       impl->active_play_stream.clear();
     }
     impl->stop_audio_render_loop();
-    impl->callbacks = {};
     if (impl->engine) {
       impl->engine->stopPublishingStream();
       impl->engine->setCustomVideoRenderHandler(nullptr);
@@ -439,6 +440,7 @@ void ZegoProvider::leave() {
       dcv.wait_for(dlk, std::chrono::milliseconds(1500), [&] { return done; });
       impl->engine = nullptr;
     }
+    impl->callbacks = {};
   }
   pcm_chunker_.reset();
   encoder_path_.clear();
@@ -524,6 +526,7 @@ void ZegoProvider::stop_audio() {
       impl->engine->stopPublishingStream();
     }
   }
+  pcm_chunker_.reset();
 }
 
 bool ZegoProvider::push_d3d11_texture(ID3D11Texture2D*, int, int, int64_t, bool) {
@@ -567,6 +570,7 @@ void ZegoProvider::push_pcm_audio(const int16_t* samples, size_t frame_count, in
 }
 
 bool ZegoProvider::subscribe_video(const std::string& stream_id, bool enabled) {
+  std::lock_guard<std::mutex> lock(gate_);
   auto* holder = static_cast<ZegoHolder*>(impl_holder_);
   auto impl = holder ? holder->impl : nullptr;
   if (!impl || !impl->engine || stream_id.empty()) return false;
@@ -594,6 +598,7 @@ bool ZegoProvider::subscribe_video(const std::string& stream_id, bool enabled) {
 }
 
 bool ZegoProvider::subscribe_audio(const std::string& stream_id, bool enabled) {
+  std::lock_guard<std::mutex> lock(gate_);
   auto* holder = static_cast<ZegoHolder*>(impl_holder_);
   auto impl = holder ? holder->impl : nullptr;
   if (!impl || !impl->engine || stream_id.empty()) return false;
@@ -623,6 +628,7 @@ void ZegoProvider::request_key_frame(const std::string&) {}
 void ZegoProvider::set_playback_volume(int volume) {
   int v = std::clamp(volume, 0, 100);
   playback_volume_.store(v);
+  std::lock_guard<std::mutex> lock(gate_);
   auto* holder = static_cast<ZegoHolder*>(impl_holder_);
   auto impl = holder ? holder->impl : nullptr;
   if (impl && impl->engine) {
@@ -631,6 +637,7 @@ void ZegoProvider::set_playback_volume(int volume) {
 }
 
 void ZegoProvider::renew_token(const std::string& token) {
+  std::lock_guard<std::mutex> lock(gate_);
   auto* holder = static_cast<ZegoHolder*>(impl_holder_);
   auto impl = holder ? holder->impl : nullptr;
   if (impl && impl->engine) impl->engine->renewToken(impl->room_id, token);

@@ -30,6 +30,7 @@ struct AgoraImpl final : public agora::rtc::IRtcEngineEventHandler, public agora
   agora::rtc::IRtcEngine* engine = nullptr;
   agora::media::IMediaEngine* media = nullptr;
   RtcCallbacks callbacks;
+  std::atomic<bool> leaving{false};
   std::string* encoder_path_ptr = nullptr;
   std::mutex state_gate;
   uint32_t active_video_uid = 0;
@@ -75,7 +76,8 @@ struct AgoraImpl final : public agora::rtc::IRtcEngineEventHandler, public agora
 
   void onRemoteVideoStateChanged(agora::rtc::uid_t uid, agora::rtc::REMOTE_VIDEO_STATE state,
                                  agora::rtc::REMOTE_VIDEO_STATE_REASON reason, int) override {
-    if (!callbacks.on_publication) return;
+    if (leaving.load(std::memory_order_acquire) || !callbacks.on_publication) return;
+    if (reason == agora::rtc::REMOTE_VIDEO_STATE_REASON_LOCAL_MUTED) return;
     std::string sid = std::to_string(uid);
     if (state == agora::rtc::REMOTE_VIDEO_STATE_STARTING || state == agora::rtc::REMOTE_VIDEO_STATE_DECODING) {
       callbacks.on_publication(static_cast<uint32_t>(uid), sid, true, true);
@@ -87,8 +89,30 @@ struct AgoraImpl final : public agora::rtc::IRtcEngineEventHandler, public agora
   }
 
   void onUserMuteVideo(agora::rtc::uid_t uid, bool muted) override {
+    if (leaving.load(std::memory_order_acquire)) return;
     if (callbacks.on_publication) {
       callbacks.on_publication(static_cast<uint32_t>(uid), std::to_string(uid), true, !muted);
+    }
+  }
+
+  void onRemoteAudioStateChanged(agora::rtc::uid_t uid, agora::rtc::REMOTE_AUDIO_STATE state,
+                                 agora::rtc::REMOTE_AUDIO_STATE_REASON reason, int) override {
+    if (leaving.load(std::memory_order_acquire) || !callbacks.on_publication) return;
+    if (reason == agora::rtc::REMOTE_AUDIO_REASON_LOCAL_MUTED) return;
+    std::string sid = std::to_string(uid);
+    if (state == agora::rtc::REMOTE_AUDIO_STATE_STARTING || state == agora::rtc::REMOTE_AUDIO_STATE_DECODING) {
+      callbacks.on_publication(static_cast<uint32_t>(uid), sid, false, true);
+    } else if (state == agora::rtc::REMOTE_AUDIO_STATE_STOPPED || state == agora::rtc::REMOTE_AUDIO_STATE_FAILED ||
+               reason == agora::rtc::REMOTE_AUDIO_REASON_REMOTE_MUTED ||
+               reason == agora::rtc::REMOTE_AUDIO_REASON_REMOTE_OFFLINE) {
+      callbacks.on_publication(static_cast<uint32_t>(uid), sid, false, false);
+    }
+  }
+
+  void onUserMuteAudio(agora::rtc::uid_t uid, bool muted) override {
+    if (leaving.load(std::memory_order_acquire)) return;
+    if (callbacks.on_publication) {
+      callbacks.on_publication(static_cast<uint32_t>(uid), std::to_string(uid), false, !muted);
     }
   }
 
@@ -151,7 +175,7 @@ struct AgoraImpl final : public agora::rtc::IRtcEngineEventHandler, public agora
   }
 
   bool onRenderVideoFrame(const char*, agora::rtc::uid_t remoteUid, VideoFrame& vf) override {
-    if (!callbacks.on_remote_frame) return true;
+    if (leaving.load(std::memory_order_acquire) || !callbacks.on_remote_frame) return true;
     uint32_t target = 0;
     {
       std::lock_guard<std::mutex> lk(state_gate);
@@ -311,12 +335,12 @@ void AgoraProvider::leave() {
   joined_.store(false);
   publishing_video_.store(false);
   publishing_audio_.store(false);
+  impl->leaving.store(true, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lk(impl->state_gate);
     impl->active_video_uid = 0;
     impl->encoder_path_ptr = nullptr;
   }
-  impl->callbacks = {};
   if (impl->media) {
     impl->media->registerVideoFrameObserver(nullptr);
     impl->media = nullptr;
@@ -326,6 +350,7 @@ void AgoraProvider::leave() {
     impl->engine->release();
     impl->engine = nullptr;
   }
+  impl->callbacks = {};
   delete impl;
   pcm_chunker_.reset();
   encoder_path_.clear();
@@ -397,6 +422,7 @@ void AgoraProvider::stop_audio() {
     opt.publishCustomAudioTrack = false;
     impl->engine->updateChannelMediaOptions(opt);
   }
+  pcm_chunker_.reset();
 }
 
 bool AgoraProvider::push_d3d11_texture(ID3D11Texture2D*, int, int, int64_t, bool) {
@@ -437,6 +463,7 @@ void AgoraProvider::push_pcm_audio(const int16_t* samples, size_t frame_count, i
 }
 
 bool AgoraProvider::subscribe_video(const std::string& stream_id, bool enabled) {
+  std::lock_guard<std::mutex> lock(gate_);
   auto* impl = static_cast<AgoraImpl*>(impl_);
   if (!impl || !impl->engine) return false;
   uint32_t uid = parse_uid_str(stream_id);
@@ -450,6 +477,7 @@ bool AgoraProvider::subscribe_video(const std::string& stream_id, bool enabled) 
 }
 
 bool AgoraProvider::subscribe_audio(const std::string& stream_id, bool enabled) {
+  std::lock_guard<std::mutex> lock(gate_);
   auto* impl = static_cast<AgoraImpl*>(impl_);
   if (!impl || !impl->engine) return false;
   uint32_t uid = parse_uid_str(stream_id);
@@ -460,6 +488,7 @@ bool AgoraProvider::subscribe_audio(const std::string& stream_id, bool enabled) 
 void AgoraProvider::request_key_frame(const std::string&) {}
 
 void AgoraProvider::set_playback_volume(int volume) {
+  std::lock_guard<std::mutex> lock(gate_);
   auto* impl = static_cast<AgoraImpl*>(impl_);
   if (impl && impl->engine) {
     impl->engine->adjustPlaybackSignalVolume(std::clamp(volume, 0, 100));
@@ -467,6 +496,7 @@ void AgoraProvider::set_playback_volume(int volume) {
 }
 
 void AgoraProvider::renew_token(const std::string& token) {
+  std::lock_guard<std::mutex> lock(gate_);
   auto* impl = static_cast<AgoraImpl*>(impl_);
   if (impl && impl->engine) impl->engine->renewToken(token.c_str());
 }

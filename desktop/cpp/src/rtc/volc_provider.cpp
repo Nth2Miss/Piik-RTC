@@ -4,6 +4,7 @@
 #include <cstring>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include "core/util.hpp"
 #include "rtc/native_runtime.hpp"
 
@@ -35,13 +36,21 @@ namespace {
 
 class RemoteSink final : public bytertc::IVideoSink {
  public:
-  RemoteSink(std::string stream_id, RtcCallbacks* cb) : stream_id_(std::move(stream_id)), cb_(cb) {}
+  RemoteSink(std::string stream_id, RtcCallbacks* cb, std::atomic<bool>* leaving)
+      : stream_id_(std::move(stream_id)), cb_(cb), leaving_(leaving) {}
+  void set_active(bool active) { active_.store(active, std::memory_order_release); }
   bool onFrame(bytertc::IVideoFrame* frame) override {
+    if (!active_.load(std::memory_order_acquire) || (leaving_ && leaving_->load(std::memory_order_acquire))) return true;
     if (!frame || !cb_ || !cb_->on_remote_frame) return true;
     if (frame->pixelFormat() != bytertc::kVideoPixelFormatI420 || frame->numberOfPlanes() < 3) return true;
     int w = frame->width(), h = frame->height();
     if (w <= 0 || h <= 0) return true;
     int cw = (w + 1) / 2, ch = (h + 1) / 2;
+    const uint8_t* py = frame->planeData(0);
+    const uint8_t* pu = frame->planeData(1);
+    const uint8_t* pv = frame->planeData(2);
+    int sy = frame->planeStride(0), su = frame->planeStride(1), sv = frame->planeStride(2);
+    if (!py || !pu || !pv || sy < w || su < cw || sv < cw) return true;
     RawFrameI420 out;
     out.stream_id = stream_id_;
     out.width = w;
@@ -54,17 +63,18 @@ class RemoteSink final : public bytertc::IVideoSink {
     out.v.resize(static_cast<size_t>(cw) * ch);
     for (int r = 0; r < h; ++r) {
       std::memcpy(out.y.data() + static_cast<size_t>(r) * w,
-                  frame->planeData(0) + static_cast<size_t>(r) * frame->planeStride(0),
+                  py + static_cast<size_t>(r) * sy,
                   static_cast<size_t>(w));
     }
     for (int r = 0; r < ch; ++r) {
       std::memcpy(out.u.data() + static_cast<size_t>(r) * cw,
-                  frame->planeData(1) + static_cast<size_t>(r) * frame->planeStride(1),
+                  pu + static_cast<size_t>(r) * su,
                   static_cast<size_t>(cw));
       std::memcpy(out.v.data() + static_cast<size_t>(r) * cw,
-                  frame->planeData(2) + static_cast<size_t>(r) * frame->planeStride(2),
+                  pv + static_cast<size_t>(r) * sv,
                   static_cast<size_t>(cw));
     }
+    if (!active_.load(std::memory_order_acquire) || (leaving_ && leaving_->load(std::memory_order_acquire))) return true;
     cb_->on_remote_frame(out);
     return true;
   }
@@ -74,6 +84,8 @@ class RemoteSink final : public bytertc::IVideoSink {
  private:
   std::string stream_id_;
   RtcCallbacks* cb_;
+  std::atomic<bool>* leaving_;
+  std::atomic<bool> active_{true};
 };
 
 struct VolcImpl final : public bytertc::IRTCEngineEventHandler, public bytertc::IRTCRoomEventHandler {
@@ -82,16 +94,21 @@ struct VolcImpl final : public bytertc::IRTCEngineEventHandler, public bytertc::
   bytertc::IRTCRoom* room = nullptr;
   bytertc::IHWDeviceContext* hw_ctx = nullptr;
   RtcCallbacks callbacks;
+  std::atomic<bool> leaving{false};
   double last_cpu_app = 0.0;
   std::mutex sink_gate;
+  // Keep sinks alive until destroyRTCEngine() finishes: setRemoteVideoSink(..., nullptr)
+  // detaches asynchronously and the SDK render thread may still finish an in-flight onFrame().
   std::unordered_map<std::string, std::unique_ptr<RemoteSink>> sinks;
+  std::unordered_set<std::string> registered_sinks;
 
   void onError(int code) override {
+    if (leaving.load(std::memory_order_acquire)) return;
     util::log_write("volc onError: " + std::to_string(code));
     if (callbacks.on_error) callbacks.on_error(t("rtc.volc.error", {{"code", std::to_string(code)}}));
   }
   void onRoomStateChangedWithReason(const char*, const char*, bytertc::RoomState state, bytertc::RoomStateChangeReason reason) override {
-    if (!callbacks.on_connection) return;
+    if (leaving.load(std::memory_order_acquire) || !callbacks.on_connection) return;
     if (state == bytertc::kRoomStateJoinSuccess) callbacks.on_connection("CONNECTED");
     else if (state == bytertc::kRoomStateJoinFailed) {
       callbacks.on_connection("FAILED");
@@ -101,33 +118,38 @@ struct VolcImpl final : public bytertc::IRTCEngineEventHandler, public bytertc::
     }
   }
   void onTokenWillExpire() override {
+    if (leaving.load(std::memory_order_acquire)) return;
     if (callbacks.on_token_will_expire) callbacks.on_token_will_expire();
   }
   void onPublishPrivilegeTokenWillExpire() override { onTokenWillExpire(); }
   void onSubscribePrivilegeTokenWillExpire() override { onTokenWillExpire(); }
   void onRoomStats(const bytertc::RtcRoomStats& stats) override {
+    if (leaving.load(std::memory_order_acquire)) return;
     last_cpu_app = stats.cpu_app_usage;
   }
   void onUserPublishStreamVideo(const char* stream_id, const bytertc::StreamInfo& info, bool published) override {
+    if (leaving.load(std::memory_order_acquire)) return;
     if (callbacks.on_publication && stream_id && info.user_id) {
       uint32_t uid = static_cast<uint32_t>(std::strtoul(info.user_id, nullptr, 10));
       callbacks.on_publication(uid, stream_id, true, published);
     }
   }
   void onUserPublishStreamAudio(const char* stream_id, const bytertc::StreamInfo& info, bool published) override {
+    if (leaving.load(std::memory_order_acquire)) return;
     if (callbacks.on_publication && stream_id && info.user_id) {
       uint32_t uid = static_cast<uint32_t>(std::strtoul(info.user_id, nullptr, 10));
       callbacks.on_publication(uid, stream_id, false, published);
     }
   }
   void onUserLeave(const char* uid_str, bytertc::UserOfflineReason) override {
+    if (leaving.load(std::memory_order_acquire)) return;
     if (callbacks.on_user_left && uid_str) {
       uint32_t uid = static_cast<uint32_t>(std::strtoul(uid_str, nullptr, 10));
       callbacks.on_user_left(uid);
     }
   }
   void onLocalStreamStats(const char*, const bytertc::StreamInfo&, const bytertc::LocalStreamStats& stats) override {
-    if (!callbacks.on_local_stats) return;
+    if (leaving.load(std::memory_order_acquire) || !callbacks.on_local_stats) return;
     const auto& v = stats.video_stats;
     LocalVideoStats out;
     out.width = v.encoded_frame_width;
@@ -145,7 +167,7 @@ struct VolcImpl final : public bytertc::IRTCEngineEventHandler, public bytertc::
     callbacks.on_local_stats(out);
   }
   void onRemoteStreamStats(const char* stream_id, const bytertc::StreamInfo& info, const bytertc::RemoteStreamStats& stats) override {
-    if (!callbacks.on_remote_stats || !stream_id) return;
+    if (leaving.load(std::memory_order_acquire) || !callbacks.on_remote_stats || !stream_id) return;
     const auto& v = stats.video_stats;
     RemoteVideoStats out;
     out.stream_id = stream_id;
@@ -229,6 +251,13 @@ bool VolcProvider::join(const std::string& app_id,
     return false;
   }
 
+  // Use 48kHz stereo music profile and disable voice ANS/AGC for screen-share audio
+  // so viewers do not hear telephony comfort-noise hiss or speech processing artifacts.
+  impl->engine->setAudioProfile(bytertc::kAudioProfileTypeHD);
+  impl->engine->setAnsMode(bytertc::kAnsModeDisable);
+  impl->engine->enableAGC(false);
+  impl->engine->setScreenAudioChannel(bytertc::kAudioChannelStereo);
+
   // Provide our shared D3D11 device so the SDK hardware encoder can consume
   // WGC textures directly from VRAM (NVENC / AMF / QSV).
   if (d3d_device_ && d3d_context_) {
@@ -288,7 +317,18 @@ void VolcProvider::leave() {
   joined_.store(false);
   publishing_video_.store(false);
   publishing_audio_.store(false);
-  impl->callbacks = {};
+  impl->leaving.store(true, std::memory_order_release);
+  if (impl->engine) {
+    std::lock_guard<std::mutex> slock(impl->sink_gate);
+    for (const auto& [_, sink] : impl->sinks) {
+      if (sink) sink->set_active(false);
+    }
+    for (const auto& stream_id : impl->registered_sinks) {
+      bytertc::RemoteVideoSinkConfig cfg{};
+      impl->engine->setRemoteVideoSink(stream_id.c_str(), nullptr, cfg);
+    }
+    impl->registered_sinks.clear();
+  }
   if (impl->room) {
     impl->room->publishStreamVideo(false);
     impl->room->publishStreamAudio(false);
@@ -297,18 +337,16 @@ void VolcProvider::leave() {
     impl->room = nullptr;
   }
   if (impl->engine) {
-    // Detach all remote sinks before destroying the engine.
-    std::lock_guard<std::mutex> slock(impl->sink_gate);
-    for (const auto& [stream_id, _] : impl->sinks) {
-      bytertc::RemoteVideoSinkConfig cfg{};
-      impl->engine->setRemoteVideoSink(stream_id.c_str(), nullptr, cfg);
-    }
-    impl->sinks.clear();
     // Do not call setVideoSourceHWDeviceContext(engine, nullptr) (SDK dereferences
     // non-null hw_context) and do not call hw_ctx->release() after destroyRTCEngine().
     bytertc::IRTCEngine::destroyRTCEngine();
     impl->engine = nullptr;
   }
+  {
+    std::lock_guard<std::mutex> slock(impl->sink_gate);
+    impl->sinks.clear();
+  }
+  impl->callbacks = {};
   impl->hw_ctx = nullptr;
   delete impl;
   pcm_chunker_.reset();
@@ -373,6 +411,7 @@ void VolcProvider::stop_audio() {
   publishing_audio_.store(false);
   auto* impl = static_cast<VolcImpl*>(impl_);
   if (impl && impl->room) impl->room->publishStreamAudio(false);
+  pcm_chunker_.reset();
 }
 
 bool VolcProvider::push_d3d11_texture(ID3D11Texture2D* texture, int width, int height, int64_t timestamp_us, bool is_nv12) {
@@ -453,37 +492,53 @@ void VolcProvider::push_pcm_audio(const int16_t* samples, size_t frame_count, in
 }
 
 bool VolcProvider::subscribe_video(const std::string& stream_id, bool enabled) {
+  std::lock_guard<std::mutex> lock(gate_);
   auto* impl = static_cast<VolcImpl*>(impl_);
-  if (!impl || !impl->room || !impl->engine) return false;
-  std::lock_guard<std::mutex> slock(impl->sink_gate);
+  if (!impl || !impl->room || !impl->engine || stream_id.empty()) return false;
   if (enabled) {
-    auto it = impl->sinks.find(stream_id);
-    if (it == impl->sinks.end()) {
-      auto sink = std::make_unique<RemoteSink>(stream_id, &impl->callbacks);
-      bytertc::RemoteVideoSinkConfig cfg{};
-      cfg.position = bytertc::kRemoteVideoSinkPositionAfterPostProcess;
-      cfg.pixel_format = bytertc::kVideoPixelFormatI420;
-      impl->engine->setRemoteVideoSink(stream_id.c_str(), sink.get(), cfg);
-      impl->sinks[stream_id] = std::move(sink);
+    {
+      std::lock_guard<std::mutex> slock(impl->sink_gate);
+      auto it = impl->sinks.find(stream_id);
+      if (it == impl->sinks.end()) {
+        it = impl->sinks.emplace(stream_id, std::make_unique<RemoteSink>(stream_id, &impl->callbacks, &impl->leaving)).first;
+      }
+      it->second->set_active(true);
+      if (impl->registered_sinks.insert(stream_id).second) {
+        bytertc::RemoteVideoSinkConfig cfg{};
+        cfg.position = bytertc::kRemoteVideoSinkPositionAfterPostProcess;
+        cfg.pixel_format = bytertc::kVideoPixelFormatI420;
+        if (impl->engine->setRemoteVideoSink(stream_id.c_str(), it->second.get(), cfg) < 0) {
+          impl->registered_sinks.erase(stream_id);
+        }
+      }
     }
-  } else {
+    return impl->room->subscribeStreamVideo(stream_id.c_str(), true) >= 0;
+  }
+
+  int ret = impl->room->subscribeStreamVideo(stream_id.c_str(), false);
+  {
+    std::lock_guard<std::mutex> slock(impl->sink_gate);
     auto it = impl->sinks.find(stream_id);
-    if (it != impl->sinks.end()) {
+    if (it != impl->sinks.end() && it->second) {
+      it->second->set_active(false);
+    }
+    if (impl->registered_sinks.erase(stream_id) > 0) {
       bytertc::RemoteVideoSinkConfig cfg{};
       impl->engine->setRemoteVideoSink(stream_id.c_str(), nullptr, cfg);
-      impl->sinks.erase(it);
     }
   }
-  return impl->room->subscribeStreamVideo(stream_id.c_str(), enabled) >= 0;
+  return ret >= 0;
 }
 
 bool VolcProvider::subscribe_audio(const std::string& stream_id, bool enabled) {
+  std::lock_guard<std::mutex> lock(gate_);
   auto* impl = static_cast<VolcImpl*>(impl_);
-  if (!impl || !impl->room) return false;
+  if (!impl || !impl->room || stream_id.empty()) return false;
   return impl->room->subscribeStreamAudio(stream_id.c_str(), enabled) >= 0;
 }
 
 void VolcProvider::request_key_frame(const std::string& stream_id) {
+  std::lock_guard<std::mutex> lock(gate_);
   auto* impl = static_cast<VolcImpl*>(impl_);
   if (impl && impl->engine && !stream_id.empty()) {
     impl->engine->requestRemoteVideoKeyFrame(stream_id.c_str());
@@ -491,6 +546,7 @@ void VolcProvider::request_key_frame(const std::string& stream_id) {
 }
 
 void VolcProvider::set_playback_volume(int volume) {
+  std::lock_guard<std::mutex> lock(gate_);
   auto* impl = static_cast<VolcImpl*>(impl_);
   if (impl && impl->engine) {
     impl->engine->setPlaybackVolume(std::clamp(volume, 0, 100));
@@ -498,6 +554,7 @@ void VolcProvider::set_playback_volume(int volume) {
 }
 
 void VolcProvider::renew_token(const std::string& token) {
+  std::lock_guard<std::mutex> lock(gate_);
   auto* impl = static_cast<VolcImpl*>(impl_);
   if (impl && impl->room) impl->room->updateToken(token.c_str());
 }
