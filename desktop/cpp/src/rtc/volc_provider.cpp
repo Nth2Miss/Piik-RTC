@@ -379,13 +379,39 @@ bool VolcProvider::start_video(int width, int height, int fps, int max_bitrate_k
   r = impl->room->publishStreamVideo(true);
   if (r < 0) { error = t("rtc.volc.publishFailed", {{"code", std::to_string(r)}}); return false; }
 
+  video_fps_ = fps;
+  video_max_bitrate_kbps_ = max_bitrate_kbps;
+  video_optimization_ = optimization;
   bgra_fallback_.store(false);
   d3d11_reject_count_.store(0);
   d3d11_active_.store(impl->hw_ctx != nullptr);
+  util::log_write("volc start_video: " + std::to_string(width) + "x" + std::to_string(height) +
+                  " fps=" + std::to_string(fps) + " max_kbps=" + std::to_string(max_bitrate_kbps) +
+                  " opt=" + optimization + " hw=" + (impl->hw_ctx ? "1" : "0"));
   encoder_path_ = impl->hw_ctx ? t("rtc.volc.pathZeroCopy")
                                : t("rtc.volc.pathBgra");
   publishing_video_.store(true);
   return true;
+}
+
+void VolcProvider::update_video_size(int width, int height) {
+  std::lock_guard<std::mutex> lock(gate_);
+  if (!publishing_video_.load() || width <= 0 || height <= 0) return;
+  auto* impl = static_cast<VolcImpl*>(impl_);
+  if (!impl || !impl->engine) return;
+  bytertc::VideoEncoderConfig cfg{};
+  cfg.width = width;
+  cfg.height = height;
+  cfg.frame_rate = video_fps_;
+  cfg.max_bitrate = video_max_bitrate_kbps_;
+  cfg.encoder_preference = (video_optimization_ == "detail")
+                               ? bytertc::VideoEncodePreference::kVideoEncodePreferenceQuality
+                               : (video_optimization_ == "balanced")
+                                     ? bytertc::VideoEncodePreference::kVideoEncodePreferenceAuto
+                                     : bytertc::VideoEncodePreference::kVideoEncodePreferenceFramerate;
+  int r = impl->engine->setVideoEncoderConfig(cfg);
+  util::log_write("volc update_video_size: " + std::to_string(width) + "x" + std::to_string(height) +
+                  " ret=" + std::to_string(r));
 }
 
 void VolcProvider::stop_video() {
@@ -577,6 +603,7 @@ bool VolcProvider::ensure_dll_loaded(std::string& error) { error = t("rtc.volc.n
 bool VolcProvider::join(const std::string&, const std::string&, const std::string&, uint32_t, ID3D11Device*, ID3D11DeviceContext*, const RtcCallbacks&, std::string& error) { error = t("rtc.volc.noSdk"); return false; }
 void VolcProvider::leave() {}
 bool VolcProvider::start_video(int, int, int, int, const std::string&, std::string& error) { error = t("rtc.volc.noSdk"); return false; }
+void VolcProvider::update_video_size(int, int) {}
 void VolcProvider::stop_video() {}
 bool VolcProvider::start_audio() { return false; }
 void VolcProvider::stop_audio() {}

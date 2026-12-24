@@ -22,6 +22,7 @@ class AgoraProvider final : public IRtcProvider {
   void leave() override;
 
   bool start_video(int width, int height, int fps, int max_bitrate_kbps, const std::string& optimization, std::string& error) override;
+  void update_video_size(int width, int height) override;
   void stop_video() override;
   bool start_audio() override;
   void stop_audio() override;
@@ -51,6 +52,9 @@ class AgoraProvider final : public IRtcProvider {
   std::atomic<bool> publishing_video_{false};
   std::atomic<bool> publishing_audio_{false};
   std::string encoder_path_;
+  int video_fps_ = 30;
+  int video_max_bitrate_kbps_ = 5000;
+  std::string video_optimization_;
   void* impl_ = nullptr;
   PcmChunker pcm_chunker_;
 };

@@ -25,6 +25,7 @@ class VolcProvider final : public IRtcProvider {
   void leave() override;
 
   bool start_video(int width, int height, int fps, int max_bitrate_kbps, const std::string& optimization, std::string& error) override;
+  void update_video_size(int width, int height) override;
   void stop_video() override;
   bool start_audio() override;
   void stop_audio() override;
@@ -56,6 +57,9 @@ class VolcProvider final : public IRtcProvider {
   std::atomic<bool> bgra_fallback_{false};
   std::atomic<int> d3d11_reject_count_{0};
   std::string encoder_path_;
+  int video_fps_ = 30;
+  int video_max_bitrate_kbps_ = 5000;
+  std::string video_optimization_;
   RtcCallbacks callbacks_;
   void* impl_ = nullptr;
   ID3D11Device* d3d_device_ = nullptr;

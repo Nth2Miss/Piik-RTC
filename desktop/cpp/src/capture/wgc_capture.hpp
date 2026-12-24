@@ -16,6 +16,7 @@ class WgcCapture {
   using TextureCallback = std::function<void(ID3D11Texture2D* tex, int width, int height, int64_t timestamp_us, bool is_nv12)>;
   using BgraCallback = std::function<void(const uint8_t* data, int stride, int width, int height, int64_t timestamp_us)>;
   using EndedCallback = std::function<void(const std::string& reason)>;
+  using SizeCallback = std::function<void(int width, int height)>;
 
   WgcCapture(ID3D11Device* device, ID3D11DeviceContext* context);
   ~WgcCapture();
@@ -36,6 +37,10 @@ class WgcCapture {
   // Allows the RTC engine to ask for CPU BGRA readback only if D3D11 zero-copy fails.
   void set_readback_enabled(bool enabled) { readback_enabled_.store(enabled); }
   bool is_readback_enabled() const { return readback_enabled_.load(); }
+  void set_on_size_changed(SizeCallback cb) {
+    std::lock_guard<std::mutex> lock(d3d_gate_);
+    on_size_changed_ = std::move(cb);
+  }
 
   int width() const { return out_w_; }
   int height() const { return out_h_; }
@@ -68,6 +73,8 @@ class WgcCapture {
   bool out_is_nv12_ = false;
   int out_w_ = 0;
   int out_h_ = 0;
+  int target_w_ = 0;
+  int target_h_ = 0;
   int fps_ = 30;
   std::vector<uint8_t> readback_buf_;
 
@@ -84,6 +91,7 @@ class WgcCapture {
   TextureCallback on_texture_;
   BgraCallback on_bgra_;
   EndedCallback on_ended_;
+  SizeCallback on_size_changed_;
 };
 
 }  // namespace piik::capture

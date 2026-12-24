@@ -33,6 +33,20 @@ int even_dim(int v) {
   return std::max(2, v - (v % 2));
 }
 
+void compute_output_size(int src_w, int src_h, int target_w, int target_h, int& out_w, int& out_h) {
+  src_w = std::max(2, src_w);
+  src_h = std::max(2, src_h);
+  if (target_w <= 0 || target_h <= 0) {
+    out_w = even_dim(src_w);
+    out_h = even_dim(src_h);
+    return;
+  }
+  double scale = std::min({1.0, static_cast<double>(target_w) / src_w,
+                           static_cast<double>(target_h) / src_h});
+  out_w = even_dim(static_cast<int>(std::round(src_w * scale)));
+  out_h = even_dim(static_cast<int>(std::round(src_h * scale)));
+}
+
 // Crops WGC window captures down to the window's client area so off-screen
 // Win32 title bars / non-client borders on borderless fullscreen games are excluded.
 RECT compute_client_crop(HWND hwnd, int tex_w, int tex_h) {
@@ -235,6 +249,28 @@ bool WgcCapture::process_texture(ID3D11Texture2D* src, int in_w, int in_h, int64
   int crop_h = src_rc.bottom - src_rc.top;
   bool cropped = (src_rc.left != 0 || src_rc.top != 0 || src_rc.right != in_w || src_rc.bottom != in_h);
 
+  int new_out_w = out_w_;
+  int new_out_h = out_h_;
+  compute_output_size(crop_w, crop_h, target_w_, target_h_, new_out_w, new_out_h);
+  if (new_out_w != out_w_ || new_out_h != out_h_) {
+    int old_w = out_w_;
+    int old_h = out_h_;
+    out_w_ = new_out_w;
+    out_h_ = new_out_h;
+    staging_tex_.Reset();
+    out_view_.Reset();
+    out_tex_.Reset();
+    vp_input_copy_.Reset();
+    vp_.Reset();
+    vp_enum_.Reset();
+    vp_in_w_ = vp_in_h_ = 0;
+    has_last_tex_.store(false);
+    util::log_write("WGC output resized: " + std::to_string(old_w) + "x" + std::to_string(old_h) +
+                    " -> " + std::to_string(out_w_) + "x" + std::to_string(out_h_) +
+                    " (src=" + std::to_string(crop_w) + "x" + std::to_string(crop_h) + ")");
+    if (on_size_changed_) on_size_changed_(out_w_, out_h_);
+  }
+
   ID3D11Texture2D* deliver = src;
   bool is_nv12 = false;
 
@@ -431,15 +467,9 @@ bool WgcCapture::start(const CaptureSelection& selection,
     int src_w = std::max(2L, init_crop.right - init_crop.left);
     int src_h = std::max(2L, init_crop.bottom - init_crop.top);
 
-    if (target_w <= 0 || target_h <= 0) {
-      out_w_ = even_dim(src_w);
-      out_h_ = even_dim(src_h);
-    } else {
-      double scale = std::min({1.0, static_cast<double>(target_w) / src_w,
-                               static_cast<double>(target_h) / src_h});
-      out_w_ = even_dim(static_cast<int>(std::round(src_w * scale)));
-      out_h_ = even_dim(static_cast<int>(std::round(src_h * scale)));
-    }
+    target_w_ = target_w;
+    target_h_ = target_h;
+    compute_output_size(src_w, src_h, target_w_, target_h_, out_w_, out_h_);
 
     state->frame_pool = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
         state->d3d_device,

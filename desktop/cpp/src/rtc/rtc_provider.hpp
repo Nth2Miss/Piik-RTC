@@ -92,6 +92,7 @@ class IRtcProvider {
   virtual void leave() = 0;
 
   virtual bool start_video(int width, int height, int fps, int max_bitrate_kbps, const std::string& optimization, std::string& error) = 0;
+  virtual void update_video_size(int /*width*/, int /*height*/) {}
   virtual void stop_video() = 0;
   virtual bool start_audio() = 0;
   virtual void stop_audio() = 0;

@@ -382,12 +382,35 @@ bool AgoraProvider::start_video(int width, int height, int fps, int max_bitrate_
   r = impl->engine->updateChannelMediaOptions(opt);
   if (r != 0) { error = t("rtc.agora.publishFailed", {{"code", std::to_string(r)}}); return false; }
 
+  video_fps_ = fps;
+  video_max_bitrate_kbps_ = max_bitrate_kbps;
+  video_optimization_ = optimization;
   {
     std::lock_guard<std::mutex> lk(impl->state_gate);
     encoder_path_ = t("rtc.agora.bgHwReq");
   }
   publishing_video_.store(true);
   return true;
+}
+
+void AgoraProvider::update_video_size(int width, int height) {
+  std::lock_guard<std::mutex> lock(gate_);
+  if (!publishing_video_.load() || width <= 0 || height <= 0) return;
+  auto* impl = static_cast<AgoraImpl*>(impl_);
+  if (!impl || !impl->engine) return;
+  agora::rtc::VideoEncoderConfiguration cfg;
+  cfg.codecType = agora::rtc::VIDEO_CODEC_H264;
+  cfg.dimensions = agora::rtc::VideoDimensions(width, height);
+  cfg.frameRate = video_fps_;
+  cfg.bitrate = video_max_bitrate_kbps_;
+  cfg.orientationMode = agora::rtc::ORIENTATION_MODE_ADAPTIVE;
+  cfg.degradationPreference = (video_optimization_ == "detail")
+                                  ? agora::rtc::MAINTAIN_QUALITY
+                                  : (video_optimization_ == "motion")
+                                        ? agora::rtc::MAINTAIN_FRAMERATE
+                                        : agora::rtc::MAINTAIN_BALANCED;
+  cfg.advanceOptions.encodingPreference = agora::rtc::PREFER_HARDWARE;
+  impl->engine->setVideoEncoderConfiguration(cfg);
 }
 
 void AgoraProvider::stop_video() {
@@ -527,6 +550,7 @@ bool AgoraProvider::ensure_dll_loaded(std::string& error) { error = t("rtc.agora
 bool AgoraProvider::join(const std::string&, const std::string&, const std::string&, uint32_t, ID3D11Device*, ID3D11DeviceContext*, const RtcCallbacks&, std::string& error) { error = t("rtc.agora.noSdk"); return false; }
 void AgoraProvider::leave() {}
 bool AgoraProvider::start_video(int, int, int, int, const std::string&, std::string& error) { error = t("rtc.agora.noSdk"); return false; }
+void AgoraProvider::update_video_size(int, int) {}
 void AgoraProvider::stop_video() {}
 bool AgoraProvider::start_audio() { return false; }
 void AgoraProvider::stop_audio() {}

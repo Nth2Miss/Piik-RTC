@@ -1512,6 +1512,9 @@ void AppUI::start_share(const CaptureSelection& sel) {
   share_has_audio_ = (sel.audio_mode != "none");
 
   std::string err;
+  wgc_->set_on_size_changed([rtc](int w, int h) {
+    rtc->update_video_size(w, h);
+  });
   bool ok = wgc_->start(
       sel,
       tw, th, config_.prefs.fps,
@@ -1570,7 +1573,9 @@ void AppUI::start_share(const CaptureSelection& sel) {
     }
   }
 
-  if (!rtc->start_video(tw, th, config_.prefs.fps, bitrate, config_.prefs.optimization, err)) {
+  int enc_w = wgc_->width() > 0 ? wgc_->width() : tw;
+  int enc_h = wgc_->height() > 0 ? wgc_->height() : th;
+  if (!rtc->start_video(enc_w, enc_h, config_.prefs.fps, bitrate, config_.prefs.optimization, err)) {
     audio_.stop();
     wgc_->stop();
     show_notice(err, true);
@@ -1612,7 +1617,10 @@ void AppUI::start_share(const CaptureSelection& sel) {
 void AppUI::stop_share() {
   audio_.stop();
   if (auto* rtc = active_rtc()) rtc->stop_audio();
-  if (wgc_) wgc_->stop();
+  if (wgc_) {
+    wgc_->set_on_size_changed(nullptr);
+    wgc_->stop();
+  }
   if (auto* rtc = active_rtc()) rtc->stop_video();
   if (sharing_) {
     sharing_ = false;

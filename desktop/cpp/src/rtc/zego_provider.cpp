@@ -470,6 +470,8 @@ bool ZegoProvider::start_video(int width, int height, int fps, int max_bitrate_k
                     : ZEGO_TRAFFIC_CONTROL_PROPERTY_ADAPTIVE_RESOLUTION;
   impl->engine->enableTrafficControl(true, tc_prop);
 
+  video_fps_ = fps;
+  video_max_bitrate_kbps_ = capped_br;
   {
     std::lock_guard<std::mutex> lk(impl->state_gate);
     impl->pub_width = capped_w;
@@ -485,6 +487,27 @@ bool ZegoProvider::start_video(int width, int height, int fps, int max_bitrate_k
   }
   publishing_video_.store(true);
   return true;
+}
+
+void ZegoProvider::update_video_size(int width, int height) {
+  std::lock_guard<std::mutex> lock(gate_);
+  if (!publishing_video_.load() || width <= 0 || height <= 0) return;
+  auto* holder = static_cast<ZegoHolder*>(impl_holder_);
+  auto impl = holder ? holder->impl : nullptr;
+  if (!impl || !impl->engine) return;
+  int capped_w = std::min(width, 1920);
+  int capped_h = std::min(height, 1080);
+  ZegoVideoConfig vcfg(ZEGO_VIDEO_CONFIG_PRESET_1080P);
+  vcfg.captureWidth = capped_w;
+  vcfg.captureHeight = capped_h;
+  vcfg.encodeWidth = capped_w;
+  vcfg.encodeHeight = capped_h;
+  vcfg.fps = video_fps_;
+  vcfg.bitrate = video_max_bitrate_kbps_;
+  impl->engine->setVideoConfig(vcfg);
+  std::lock_guard<std::mutex> lk(impl->state_gate);
+  impl->pub_width = capped_w;
+  impl->pub_height = capped_h;
 }
 
 void ZegoProvider::stop_video() {
@@ -671,6 +694,7 @@ bool ZegoProvider::ensure_dll_loaded(std::string& error) { error = t("rtc.zego.n
 bool ZegoProvider::join(const std::string&, const std::string&, const std::string&, uint32_t, ID3D11Device*, ID3D11DeviceContext*, const RtcCallbacks&, std::string& error) { error = t("rtc.zego.noSdk"); return false; }
 void ZegoProvider::leave() {}
 bool ZegoProvider::start_video(int, int, int, int, const std::string&, std::string& error) { error = t("rtc.zego.noSdk"); return false; }
+void ZegoProvider::update_video_size(int, int) {}
 void ZegoProvider::stop_video() {}
 bool ZegoProvider::start_audio() { return false; }
 void ZegoProvider::stop_audio() {}
