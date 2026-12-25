@@ -10,7 +10,7 @@ import { zegoToken } from './providers/zego/token.js';
 import { volcToken } from './providers/volc/token.js';
 import { QuotaMonitor, QUOTA_RESERVE_MINUTES } from './quota/monitor.js';
 import { clientIp, logEvent, providerLabel, roomLabel } from './shared/log.js';
-import { compareVersions } from './shared/version.js';
+import { compareVersions, parseVersion } from './shared/version.js';
 import { attachBotRoutes, PROVIDER_ORDER } from './bot/api.js';
 import packageInfo from '../package.json' with { type: 'json' };
 
@@ -93,9 +93,7 @@ export function createApp(env = process.env, store = new RoomStore(), options = 
   });
   app.use((req, _res, next) => {
     const desktop = req.get('x-desktop-version');
-    const minVersion = desktop === undefined ? null : desktopMinimum;
-    const comparison = minVersion ? compareVersions(desktop, minVersion) : 0;
-    req.roomAccess = { minVersion, joinable: comparison !== null && comparison >= 0 };
+    req.desktopVersion = desktop === undefined ? undefined : parseVersion(desktop)?.join('.') || null;
     next();
   });
   const participants = id => lifecycle.active(id)
@@ -104,17 +102,24 @@ export function createApp(env = process.env, store = new RoomStore(), options = 
     const lower = name.toLocaleLowerCase();
     return lifecycle.active(roomId).some(s => s.userId !== identity && s.name.toLocaleLowerCase() === lower);
   };
-  const publicRoom = (room, identity, roomAccess) => {
+  const roomAccess = (room, desktopVersion) => {
+    if (desktopVersion === undefined) return { minVersion: null, joinable: true };
+    const minVersion = room.minVersion && (!desktopMinimum || compareVersions(room.minVersion, desktopMinimum) > 0)
+      ? room.minVersion : desktopMinimum;
+    const comparison = minVersion ? compareVersions(desktopVersion, minVersion) : 0;
+    return { minVersion, joinable: comparison !== null && comparison >= 0 };
+  };
+  const publicRoom = (room, identity, desktopVersion) => {
     return { id: room.id, name: room.name, description: room.description,
       createdAt: room.createdAt, updatedAt: room.updatedAt, inviteKey: room.inviteKey, provider: room.provider,
-      isOwner: room.ownerId === identity, onlineCount: participants(room.id).length, ...roomAccess,
+      isOwner: room.ownerId === identity, onlineCount: participants(room.id).length, ...roomAccess(room, desktopVersion),
       closesAt: room.emptySince === null ? null : room.emptySince + EMPTY_ROOM_TIMEOUT };
   };
   app.locals.participants = participants;
   app.locals.publicRoom = publicRoom;
   const availableProviders = () => PROVIDER_ORDER.filter(provider => providers[provider]);
   // 浏览器与 bot 接口共用创建规则，避免配额、名额和名称校验出现两套实现。
-  async function createRoomFor(identity, body, { defaultName = '', requireProvider = false, initiator = null } = {}) {
+  async function createRoomFor(identity, body, { defaultName = '', minVersion = null, requireProvider = false, initiator = null } = {}) {
     const provider = body?.provider ?? (requireProvider ? '' : 'agora');
     if (!provider) return { status: 400, error: '请选择 RTC 服务商。', providers: availableProviders() };
     if (!Object.hasOwn(providers, provider)) return { status: 400, error: '不支持的 RTC 服务商。', providers: availableProviders() };
@@ -129,7 +134,7 @@ export function createApp(env = process.env, store = new RoomStore(), options = 
     lifecycle.sweep();
     if (store.count(identity) >= 50) return { status: 429, error: '创建的房间太多，请关闭不用的房间。' };
     const now = Date.now();
-    const room = { id: randomBytes(6).toString('hex'), ownerId: identity, initiator, inviteKey: secret(), provider, ...fields, createdAt: now, updatedAt: now };
+    const room = { id: randomBytes(6).toString('hex'), ownerId: identity, initiator, inviteKey: secret(), provider, minVersion, ...fields, createdAt: now, updatedAt: now };
     store.create(room);
     return { room };
   }
@@ -175,14 +180,14 @@ export function createApp(env = process.env, store = new RoomStore(), options = 
   });
   app.get('/api/rooms', (req, res) => {
     lifecycle.sweep();
-    res.json({ rooms: store.all().map(room => publicRoom(room, req.identity, req.roomAccess)) });
+    res.json({ rooms: store.all().map(room => publicRoom(room, req.identity, req.desktopVersion)) });
   });
-  app.get('/api/rooms/:id', access, (req, res) => res.json(publicRoom(req.room, req.identity, req.roomAccess)));
+  app.get('/api/rooms/:id', access, (req, res) => res.json(publicRoom(req.room, req.identity, req.desktopVersion)));
   app.post('/api/rooms', async (req, res) => {
-    const result = await createRoomFor(req.identity, req.body, { defaultName: req.profile.name });
+    const result = await createRoomFor(req.identity, req.body, { defaultName: req.profile.name, minVersion: req.desktopVersion });
     if (!result.room) return res.status(result.status).json({ error: result.error, ...(result.providers ? { providers: result.providers } : {}) });
     logEvent('创建房间', { ip:clientIp(req), room:roomLabel(result.room), name:result.room.name, provider:providerLabel(result.room.provider) });
-    res.status(201).json(publicRoom(store.get(result.room.id), req.identity, req.roomAccess));
+    res.status(201).json(publicRoom(store.get(result.room.id), req.identity, req.desktopVersion));
   });
   app.patch('/api/rooms/:id', access, async (req, res) => {
     if (req.room.ownerId !== req.identity) return res.status(403).json({ error: '只有房主可以修改房间。' });
@@ -193,7 +198,7 @@ export function createApp(env = process.env, store = new RoomStore(), options = 
       return res.status(403).json({ error: '服务商预计可用时长已达到 500 分钟保护线，房间已关闭。' });
     }
     store.update(req.room.id, fields.name, fields.description);
-    res.json(publicRoom(store.get(req.room.id), req.identity, req.roomAccess));
+    res.json(publicRoom(store.get(req.room.id), req.identity, req.desktopVersion));
     app.locals.notifyRoom(req.room.id, true);
   });
   app.delete('/api/rooms/:id', access, (req, res) => {
@@ -205,10 +210,11 @@ export function createApp(env = process.env, store = new RoomStore(), options = 
   });
   app.post('/api/rooms/:id/save', access, (req, res) => {
     store.save(req.room.id, req.identity);
-    res.json(publicRoom(req.room, req.identity, req.roomAccess));
+    res.json(publicRoom(req.room, req.identity, req.desktopVersion));
   });
   app.post('/api/rooms/:id/token', access, async (req, res) => {
-    if (!req.roomAccess.joinable) return res.status(403).json({ error: `请将桌面端更新到 v${req.roomAccess.minVersion} 或更高版本后进入。`, minVersion: req.roomAccess.minVersion });
+    const { minVersion, joinable } = roomAccess(req.room, req.desktopVersion);
+    if (!joinable) return res.status(403).json({ error: `请将桌面端更新到 v${minVersion} 或更高版本后进入。`, minVersion });
     if (!providers[req.room.provider || 'agora']) return res.status(503).json({ error: '该房间的服务端 RTC 凭据尚未配置，或应用 ID 与已有用量记录不匹配。' });
     const status = await monitor.check();
     if (status[req.room.provider || 'agora']?.remaining <= QUOTA_RESERVE_MINUTES || !store.get(req.room.id)) return res.status(403).json({ error: '服务商预计可用时长已达到 500 分钟保护线，房间已关闭。' });
@@ -245,7 +251,7 @@ export function createApp(env = process.env, store = new RoomStore(), options = 
     const token = req.room.provider === 'zego' ? zegoToken(zegoId, env.ZEGO_SERVER_SECRET, String(session.uid), req.room.id, rtcTokenLifetime) : volcApp ? volcToken(volcApp.appId, volcApp.appKey, req.room.id, String(session.uid), rtcTokenLifetime) :
       agoraToken(env.AGORA_APP_ID, env.AGORA_APP_CERTIFICATE, req.room.id, session.uid, rtcTokenLifetime);
     res.json({ appId: req.room.provider === 'zego' ? zegoId : volcApp ? volcApp.appId : env.AGORA_APP_ID, provider: req.room.provider, token, uid: session.uid, sessionKey: session.key,
-      expiresAt: session.expiresAt, room: publicRoom(store.get(req.room.id), req.identity, req.roomAccess), displayName: session.name });
+      expiresAt: session.expiresAt, room: publicRoom(store.get(req.room.id), req.identity, req.desktopVersion), displayName: session.name });
     app.locals.notifyRoom(req.room.id);
   });
   app.post('/api/rooms/:id/presence', access, ownSession, (req, res) => {
@@ -254,7 +260,7 @@ export function createApp(env = process.env, store = new RoomStore(), options = 
       { ip:clientIp(req), room:roomLabel(req.room), name:req.session.name, provider:providerLabel(req.room.provider) });
     store.occupied(req.room.id, Date.now());
     app.locals.notifyRoom(req.room.id);
-    res.json({ participants: participants(req.room.id), room: publicRoom(store.get(req.room.id), req.identity, req.roomAccess), quotaHealthy:monitor.healthy() });
+    res.json({ participants: participants(req.room.id), room: publicRoom(store.get(req.room.id), req.identity, req.desktopVersion), quotaHealthy:monitor.healthy() });
   });
   app.post('/api/rooms/:id/leave', access, ownSession, (req, res) => {
     lifecycle.leave(req.session.key);

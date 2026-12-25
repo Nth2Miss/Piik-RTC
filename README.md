@@ -58,7 +58,7 @@ npm run desktop:build    # 构建 release/Piik-RTC-v<版本>.exe
 npm run desktop:build -- --server=https://piik.example.com   # 内嵌并固定服务器
 ```
 
-构建需要 Node.js 24+ 和 .NET 9 SDK。未内嵌服务器地址时，首次启动填写地址，之后可在右键菜单“服务器设置…”中修改；内嵌地址的客户端会固定使用该地址，用户无法更改，并且会把地址写入 `%LOCALAPPDATA%\PiikRTC\server.lock`，自动更新替换为正式版后仍保持锁定。启动时会自动检查更新，也可以右键选择“检查更新…”。服务端可用 `MIN_DESKTOP_VERSION` 统一设置所有房间的最低桌面端版本，默认不限制。网页端不受此设置影响，建房者的版本也不影响其他成员入房。
+构建需要 Node.js 24+ 和 .NET 9 SDK。未内嵌服务器地址时，首次启动填写地址，之后可在右键菜单“服务器设置…”中修改；内嵌地址的客户端会固定使用该地址，用户无法更改，并且会把地址写入 `%LOCALAPPDATA%\PiikRTC\server.lock`，自动更新替换为正式版后仍保持锁定。启动时会自动检查更新，也可以右键选择“检查更新…”。桌面端入房时须满足 `MIN_DESKTOP_VERSION`（可选）和建房桌面端版本中较高的要求。网页或机器人新建的房间只检查全局下限。网页端入房不受版本限制。
 
 架构、限制和排障见 [docs/desktop.md](docs/desktop.md)。
 

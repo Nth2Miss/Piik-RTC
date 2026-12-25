@@ -14,7 +14,7 @@
 
 ## 检查与一键更新
 
-服务端通过 `MIN_DESKTOP_VERSION` 统一设置桌面端入房下限，默认不限制。已有房间也遵循当前配置。仅发布桌面端修复时无需同步更新服务端或调整下限。
+桌面端入房时，版本须同时满足服务端的 `MIN_DESKTOP_VERSION` 和建房时的桌面端版本。即使未设置全局下限，桌面端 v2.0.2 也无法进入桌面端 v2.0.3 创建的房间。网页端可正常进入。仅发布桌面端修复时无需同步更新服务端。
 
 - 支持自动与手动检查 GitHub Releases：优先走 `https://gh-proxy.org/`、`https://v4.gh-proxy.org/`、`https://v6.gh-proxy.org/`、`https://cdn.gh-proxy.org/` 四条代理线路，全部不可用时回退官方 GitHub 直连（`version.json`、GitHub API 与 `releases.atom`）。
 - 发现新版本后点击「立即更新」会对上述四条代理线路并行测速并优先选择最快的节点下载新版 `Piik-RTC-v<版本>.exe`，代理均不可用时回退 GitHub 直连；校验 SHA-256（来自 GitHub Release `digest` 或清单），校验通过后自动启动新版并接管单实例锁，随后清理旧版可执行文件。

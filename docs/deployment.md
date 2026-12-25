@@ -38,7 +38,7 @@ chmod 600 .env
 | `AGORA_PROJECT_ID`、`AGORA_CUSTOMER_KEY`、`AGORA_CUSTOMER_SECRET` | 可选 | 声网 REST 用量查询凭据 |
 | `RTC_USAGE_CACHE_SECONDS` | 可选 | 服务状态服务端缓存秒数，默认 `300`，范围 1–86400 |
 | `PORT` | 可选 | 服务端监听端口，默认 `3000` |
-| `MIN_DESKTOP_VERSION` | 可选 | 所有房间统一的桌面端入房下限，例如 `2.0.0`。留空或未设置时不限制，网页端不参与比较。修改后执行 `docker compose up -d --force-recreate` 使配置生效。 |
+| `MIN_DESKTOP_VERSION` | 可选 | 桌面端全局入房下限，例如 `2.0.0`。与房间记录的版本取较高值，留空仅检查房间版本。旧房间保留原有版本记录。新建的网页和机器人房间只检查全局下限。网页端入房免检。修改后执行 `docker compose up -d --force-recreate` 使配置生效。 |
 | `PUBLIC_ORIGIN` | 公网部署时 | 对外 HTTPS 来源，如 `https://screen.example.com`，用于 Cookie 安全属性和跨站请求校验 |
 | `SCREEN_PORT` | 可选 | Docker Compose 映射到宿主机的端口，默认 `3000` |
 
