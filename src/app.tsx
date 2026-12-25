@@ -560,6 +560,15 @@ function App({ service }: { service:RoomService }) {
   const { lang, t } = useTr();
   const state = useSyncExternalStore(service.subscribe, service.getSnapshot);
   useEffect(() => { service.syncLanguage(); }, [lang, service]);
+  useEffect(() => {
+    if (isDesktopApp || state.view !== 'room') return;
+    const confirmLeave = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', confirmLeave);
+    return () => window.removeEventListener('beforeunload', confirmLeave);
+  }, [state.view]);
   const [statusPage, setStatusPage] = useState(location.hash === '#status');
   useEffect(() => { const update = () => setStatusPage(location.hash === '#status'); window.addEventListener('hashchange', update); return () => window.removeEventListener('hashchange', update); }, []);
   const [dialog,setDialog] = useState<'create'|'edit'|'join'|'settings'|'help'|'members'|'connection'|'capture'|null>(null);

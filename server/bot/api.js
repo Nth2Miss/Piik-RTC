@@ -95,7 +95,7 @@ export function attachBotRoutes(app, { env, providers, createRoomFor }) {
       const existing = app.locals.store.findByInitiator(initiator);
       if (existing) return res.json({ room: roomView(req, existing), reused: true });
     }
-    const result = await createRoomFor(identity, body, { defaultName: botName, minVersion: null, requireProvider: true, initiator });
+    const result = await createRoomFor(identity, body, { defaultName: botName, requireProvider: true, initiator });
     if (!result.room) return res.status(result.status).json({ error: result.error, ...(result.providers ? { providers: result.providers } : {}) });
     logEvent('bot 创建房间', { ip:clientIp(req), room:roomLabel(result.room), name:result.room.name, provider:providerLabel(result.room.provider) });
     res.status(201).json({ room: roomView(req, app.locals.store.get(result.room.id)), reused: false });
